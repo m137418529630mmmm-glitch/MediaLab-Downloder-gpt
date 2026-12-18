@@ -560,6 +560,7 @@ pub fn build_options(full: &Value) -> YtInfo {
     audios.sort_by(|a, b| {
         b.audio_rank
             .cmp(&a.audio_rank)
+            .then((b.size > 0).cmp(&(a.size > 0)))
             .then(b.abr.partial_cmp(&a.abr).unwrap_or(std::cmp::Ordering::Equal))
     });
     let best_audio = |container: &str| -> Option<&Fmt> {
@@ -575,6 +576,7 @@ pub fn build_options(full: &Value) -> YtInfo {
             .cmp(&a.height)
             .then(b.fps.cmp(&a.fps))
             .then(a.hls.cmp(&b.hls)) // direct files before streams
+            .then((b.size > 0).cmp(&(a.size > 0))) // prefer known-size direct formats
             .then(a.codec_rank().cmp(&b.codec_rank()))
             .then(b.size.cmp(&a.size))
     });
@@ -747,7 +749,7 @@ fn resolve_args(page_url: &str, cookie_file: Option<&Path>, referer: Option<&str
         v.push(path.as_os_str());
         a.push(v);
         a.push("--extractor-args".into());
-        a.push("youtube:player_client=default,web_embedded".into());
+        a.push("youtube:player_client=default,tv_simply,web_embedded".into());
     }
     if let Some(c) = cookie_file {
         a.push("--cookies".into());
@@ -1047,29 +1049,22 @@ fn resolve_now(page_url: &str, cookies: Option<&[BrowserCookie]>, referer: Optio
     let page_url = kids.as_deref().unwrap_or(page_url);
     let run = |tool: &Path, js: Option<&(&str, PathBuf)>| with_cookies(page_url, cookies, |file| run_ytdlp(tool, page_url, file, referer, js));
     let found = tool.and_then(|tool| {
-        // a video known to need the JavaScript engine: with it at once
-        let known = is_youtube(page_url) && NEEDS_JS.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|u| u == page_url);
-        let first = if known { Err(anyhow!("needs the JavaScript engine")) } else { run(&tool, None) };
-        match first {
-            Err(e) if is_youtube(page_url) && (known || only_with_js(&format!("{e:#}"))) => {
-                // videos made for children (and some others) come only from
-                // YouTube players whose links are worked out by running
-                // YouTube's script: again with a JavaScript engine
-                let Some(js) = crate::tools::js_runtime() else { return Err(e) };
-                let r = run(&tool, Some(&js));
-                if r.is_ok() {
-                    let mut list = NEEDS_JS.lock().unwrap_or_else(|p| p.into_inner());
-                    if !list.iter().any(|u| u == page_url) {
-                        list.push(page_url.to_string());
-                        if list.len() > 200 {
-                            list.remove(0);
-                        }
+        // YouTube requires a JavaScript runtime (Deno / Node / QuickJS-NG) for
+        // EJS challenge solving; without one yt-dlp still returns Ok(json) with
+        // missing file sizes and 403/server-error URLs. Always pass js_runtime()
+        // for YouTube so regular PCs behave identically to developer PCs.
+        if is_youtube(page_url) {
+            if let Some(js) = crate::tools::js_runtime() {
+                match run(&tool, Some(&js)) {
+                    Ok(v) => return Ok(v),
+                    Err(e) => {
+                        // Fall back to plain run only if the JS-enabled run failed
+                        return run(&tool, None).or(Err(e));
                     }
                 }
-                r.or(Err(e))
             }
-            other => other,
         }
+        run(&tool, None)
     });
     let mut info = match (found, &drive) {
         (Ok(json), _) => build_options(&json),
@@ -1088,6 +1083,7 @@ fn resolve_now(page_url: &str, cookies: Option<&[BrowserCookie]>, referer: Optio
 
 /// YouTube pages that gave their video only with the JavaScript engine
 /// (asked again with it at once: fresh links, the next quality).
+#[allow(dead_code)]
 static NEEDS_JS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// A YouTube page (youtube.com and its hosts, youtu.be).
@@ -1098,6 +1094,7 @@ fn is_youtube(url: &str) -> bool {
 /// yt-dlp's words when YouTube's usual player gives nothing for a video
 /// that another player (one that needs a JavaScript engine) gives: videos
 /// made for children say "unavailable" or "not available".
+#[allow(dead_code)]
 fn only_with_js(msg: &str) -> bool {
     let m = msg.to_ascii_lowercase();
     // never a video that is private, needs a sign-in or is gone for good

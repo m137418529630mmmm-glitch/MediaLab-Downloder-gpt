@@ -140,6 +140,12 @@ jobs:
           Copy-Item 'target\x86_64-pc-windows-msvc\release\MediaLabDownloader.exe' $stage
           Copy-Item 'target\x86_64-pc-windows-msvc\release\medialab-host.exe' $stage
           Copy-Item ffmpeg-out/* $stage/tools/ -Force
+          $qjsDest = Join-Path "$stage\tools" 'qjs.exe'
+          Invoke-WebRequest -Uri 'https://github.com/quickjs-ng/quickjs/releases/download/v0.18.0/qjs-windows-x86_64.exe' -OutFile $qjsDest -UseBasicParsing
+          $qjsHash = (Get-FileHash -Path $qjsDest -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($qjsHash -ne 'ff03398d74ea6e6bd3a8e58058f7003225abcac229d7d57775b7aaae812a49c7') {
+            throw "Unexpected qjs.exe SHA-256: $qjsHash"
+          }
           Copy-Item 'THIRD-PARTY-NOTICES.txt' $stage
           Set-Content -Path "$stage\LICENSE.txt" -Value 'See THIRD-PARTY-NOTICES.txt and the source repository for license information.' -Encoding UTF8
           Copy-Item 'extension\*' "$stage\extension" -Recurse -Force

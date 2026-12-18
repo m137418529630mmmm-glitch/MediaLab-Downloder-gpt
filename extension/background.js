@@ -11,7 +11,7 @@
 //     the keys that skip / force MediaLab Downloader, the video panel
 
 // Chrome / Edge / Opera load yt-core.js here; Firefox lists it in its manifest
-if (typeof importScripts === "function") importScripts("yt-core.js");
+if (typeof YT_ITAGS === "undefined" && typeof importScripts === "function") { try { importScripts("yt-core.js"); } catch {} }
 
 // enabled: the on / off switch of the add-in's window (off = the browser
 // keeps its downloads and no buttons are shown on videos)
@@ -1110,6 +1110,7 @@ async function justTaken(url) {
 const DECIDE_EARLY = !!(chrome.downloads.onDeterminingFilename && chrome.downloads.onDeterminingFilename.addListener);
 if (DECIDE_EARLY) {
   chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+    if (item && item.byExtensionId && typeof chrome !== "undefined" && chrome.runtime && item.byExtensionId === chrome.runtime.id) { if (typeof globalThis.__vdhOnDeterminingFilename === "function") { globalThis.__vdhOnDeterminingFilename(item, suggest); } else { try { suggest(); } catch (_) {} } return false; }
     let answered = false;
     const keep = () => {
       if (!answered) {
@@ -1534,9 +1535,6 @@ async function pushToTab(tabId) {
       return;
     }
     const items = await itemsForTab(tabId);
-    const count = items.filter((i) => !i.disabled).length;
-    Promise.resolve(chrome.action.setBadgeBackgroundColor({ color: "#E95432" })).catch(() => {});
-    Promise.resolve(chrome.action.setBadgeText({ tabId, text: count ? String(count) : "" })).catch(() => {});
     Promise.resolve(chrome.tabs.sendMessage(tabId, { type: "swiftget-media", items })).catch(() => {});
   } catch {}
 }
@@ -1699,11 +1697,6 @@ async function readHls(tabId, url) {
   if (!/^\s*#EXTM3U/.test(text)) return;
   const master = parseHlsMaster(text, url);
   let masterPv = null;
-  if (master && master.variants.length) {
-    const pick = master.variants[master.variants.length - 1] || master.variants[0];
-    const subText = await fetchText(pick.url);
-    if (/^\s*#EXTM3U/.test(subText)) masterPv = parseHlsMediaPreview(subText, pick.url);
-  }
   const key = `media_${tabId}`;
   const current = (await chrome.storage.session.get(key))[key] || [];
   const me = current.find((m) => m.url === url);
@@ -2197,14 +2190,36 @@ async function resolveOneVideoRaw(msg, tab) {
   // count (the others are other videos); its preview takes a moment to start, so wait for it.
   if (tab) {
     const since = Number(msg.since) || 0;
-    const wait = msg.hover ? 7000 : 1500;
+    const tokens = Array.isArray(msg.tokens) ? msg.tokens.map((t) => String(t || "").toLowerCase()).filter(Boolean) : [];
+    const wait = msg.hover ? 7000 : 2500;
     const until = Date.now() + wait;
+    const masterWaitUntil = Date.now() + 3000;
+    const isLowSingleHls = (arr) => {
+      if (arr.length !== 1) return false;
+      const item = arr[0];
+      if (!/\.m3u8|stream/i.test((item.url || "") + " " + (item.label || ""))) return false;
+      const m = /(\d{3,4})p/i.exec(item.label || item.url || "");
+      return !m || Number(m[1]) <= 360;
+    };
+    let lastFound = [];
     for (;;) {
-      const found = (await itemsForTab(tab.id, msg.hover ? since : 0)).filter((i) => !i.disabled && !i.yt);
-      if (found.length) return { items: found };
+      let found = (await itemsForTab(tab.id, msg.hover && !tokens.length ? since : 0)).filter((i) => !i.disabled && !i.yt);
+      if (tokens.length) {
+        const matched = found.filter((i) => {
+          const u = String(i.url || i.sub || "").toLowerCase();
+          return u && tokens.some((tok) => u.includes(tok));
+        });
+        found = matched;
+      }
+      if (found.length) {
+        lastFound = found;
+        // If only a single low-res child HLS playlist arrived so far, wait briefly for the master playlist qualities
+        if (!isLowSingleHls(found) || Date.now() >= masterWaitUntil) return { items: found };
+      }
       if (Date.now() >= until) break;
-      await new Promise((r) => setTimeout(r, 350));
+      await new Promise((r) => setTimeout(r, 300));
     }
+    if (lastFound.length) return { items: lastFound };
   }
   if (/unsupported url/i.test(problem) || (msg.hover && !problem)) {
     return { error: "No stream yet. Keep the mouse on the video until it plays, then press the button again." };

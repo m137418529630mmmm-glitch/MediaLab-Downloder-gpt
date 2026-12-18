@@ -258,3 +258,7 @@ function cleanYoutubeTitle(title) {
 if (typeof module !== "undefined") {
   module.exports = { YT_ITAGS, parseStream, videoIdOf, buildOptions, cleanYoutubeTitle, fmtSize, qualityTag, MP3_KEY };
 }
+
+if (typeof globalThis !== "undefined") {
+  Object.assign(globalThis, { YT_ITAGS, parseStream, videoIdOf, buildOptions, cleanYoutubeTitle, fmtSize, qualityTag, MP3_KEY });
+}

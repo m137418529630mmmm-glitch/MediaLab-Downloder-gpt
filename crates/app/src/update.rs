@@ -65,13 +65,15 @@ pub fn spawn(ui: &Ui) {
     let updater_weak = ui.updater.clone();
     let ctx_bg = ui.ctx.clone();
     ctx.rt.spawn(async move {
-        // first check right after the program opens: if an update is available, notify the user in the update window
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        let mut first = true;
-        loop {
-            if first {
-                let client = mgr.client();
-                if let Ok(Some(rel)) = selfupdate::check(&client).await {
+        // On Windows startup (--background in tray), Wi-Fi/Ethernet may take
+        // 10-60s to come up. Retry briefly on network errors so the user gets
+        // the update popup right after booting without opening the main window.
+        let boot_waits = [5u64, 15, 30, 60, 120];
+        for wait in boot_waits {
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            let client = mgr.client();
+            match selfupdate::check(&client).await {
+                Ok(Some(rel)) => {
                     if tries_of(&rel.version) < 2 {
                         let u = updater_weak.clone();
                         let c = ctx_bg.clone();
@@ -80,16 +82,21 @@ pub fn spawn(ui: &Ui) {
                         });
                         return;
                     }
+                    break;
                 }
-            } else if !BUSY.swap(true, Ordering::SeqCst) {
+                Ok(None) => break, // connected & already up to date
+                Err(_) => continue, // network not ready yet after boot; retry
+            }
+        }
+        loop {
+            tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+            if !BUSY.swap(true, Ordering::SeqCst) {
                 let started = round(&mgr, false).await;
                 BUSY.store(false, Ordering::SeqCst);
                 if started {
                     return;
                 }
             }
-            first = false;
-            tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
         }
     });
 }

@@ -94,28 +94,92 @@ async function init() {
     box.hidden = false;
   });
 
-  // the button was turned off on this site (from its own help): back on
-  chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-    let site = "";
+  // Blocked sites manager: hide floating download button on specific domains/URLs
+  const normSite = (raw) => {
+    const s = String(raw || "").trim().toLowerCase();
+    if (!s) return "";
     try {
-      site = new URL((tabs && tabs[0] && tabs[0].url) || "").hostname.toLowerCase();
+      const u = /^https?:\/\//i.test(s) ? new URL(s) : new URL("https://" + s);
+      return u.hostname.replace(/^www\./, "").toLowerCase();
     } catch {
-      return;
+      return s.replace(/^https?:\/\//i, "").split("/")[0].replace(/^www\./, "").trim();
     }
-    chrome.storage.local.get({ noButtonSites: [] }, ({ noButtonSites }) => {
-      if (!site || !(noButtonSites || []).includes(site)) return;
-      const again = document.createElement("button");
-      again.className = "act";
-      again.textContent = `Show the video button on ${site} again`;
-      again.addEventListener("click", () => {
-        chrome.storage.local.set({ noButtonSites: noButtonSites.filter((h) => h !== site) }, () => {
-          again.textContent = "Done - reload the page";
-          again.disabled = true;
+  };
+  let currentSite = "";
+  const blockInput = document.getElementById("blockSiteInput");
+  const blockAdd = document.getElementById("blockSiteAdd");
+  const blockCur = document.getElementById("blockCurrentSite");
+  const blockListEl = document.getElementById("blockedSitesList");
+  const renderBlocked = (sites) => {
+    const list = [...new Set((sites || []).map(normSite).filter(Boolean))];
+    if (blockCur && currentSite) {
+      blockCur.hidden = false;
+      const isBlocked = list.includes(currentSite);
+      const isAr = document.documentElement.lang === "ar";
+      blockCur.textContent = isBlocked
+        ? (isAr ? `إلغاء حظر ${currentSite}` : `Unblock ${currentSite}`)
+        : (isAr ? `حظر ${currentSite}` : `Block ${currentSite}`);
+      blockCur.dataset.blocked = isBlocked ? "1" : "0";
+    }
+    if (!blockListEl) return;
+    blockListEl.replaceChildren();
+    for (const h of list) {
+      const pill = document.createElement("span");
+      pill.className = "block-pill";
+      const txt = document.createElement("span");
+      txt.textContent = h;
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.textContent = "×";
+      rm.title = "Remove";
+      rm.addEventListener("click", () => {
+        chrome.storage.local.get({ noButtonSites: [] }, ({ noButtonSites }) => {
+          const next = (noButtonSites || []).filter((x) => normSite(x) !== h);
+          chrome.storage.local.set({ noButtonSites: next });
         });
       });
-      document.querySelector("section").appendChild(again);
+      pill.append(txt, rm);
+      blockListEl.appendChild(pill);
+    }
+  };
+  const addBlockedSite = (raw) => {
+    const h = normSite(raw);
+    if (!h) return;
+    chrome.storage.local.get({ noButtonSites: [] }, ({ noButtonSites }) => {
+      const list = [...new Set([...(noButtonSites || []).map(normSite).filter(Boolean), h])];
+      chrome.storage.local.set({ noButtonSites: list.slice(-500) });
     });
+  };
+  chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+    try {
+      const u = new URL((tabs && tabs[0] && tabs[0].url) || "");
+      if (/^https?:$/i.test(u.protocol)) currentSite = normSite(u.hostname);
+    } catch {}
+    chrome.storage.local.get({ noButtonSites: [] }, ({ noButtonSites }) => renderBlocked(noButtonSites));
   });
+  chrome.storage.onChanged.addListener((ch, area) => {
+    if (area === "local" && ch.noButtonSites) renderBlocked(ch.noButtonSites.newValue || []);
+  });
+  if (blockAdd && blockInput) {
+    const submitBlock = () => {
+      addBlockedSite(blockInput.value);
+      blockInput.value = "";
+    };
+    blockAdd.addEventListener("click", submitBlock);
+    blockInput.addEventListener("keydown", (e) => { if (e.key === "Enter") submitBlock(); });
+  }
+  if (blockCur) {
+    blockCur.addEventListener("click", () => {
+      if (!currentSite) return;
+      if (blockCur.dataset.blocked === "1") {
+        chrome.storage.local.get({ noButtonSites: [] }, ({ noButtonSites }) => {
+          chrome.storage.local.set({ noButtonSites: (noButtonSites || []).filter((x) => normSite(x) !== currentSite) });
+        });
+      } else {
+        addBlockedSite(currentSite);
+      }
+    });
+  }
 
   chrome.runtime.sendMessage({ type: "swiftget-status" }, (res) => {
     const el = document.getElementById("status");
@@ -193,24 +257,7 @@ function liveMedia(tab, enabled) {
       if (chrome.runtime.lastError) return;
       const list = enabled ? items || [] : [];
       state.items = list;
-      // the small pictures: asked for once for each video, then kept
-      const need = [...new Set(list.map((i) => i.metaId).filter((id) => id && !state.asked.has(id)))];
-      if (need.length) {
-        need.forEach((id) => state.asked.add(id));
-        chrome.runtime.sendMessage({ type: "swiftget-get-pics", tabId: tab.id, ids: need }, (res) => {
-          if (chrome.runtime.lastError || !res) return;
-          for (const [id, p] of Object.entries(res)) state.pics.set(id, p);
-          state.sig = null; // draw again with the pictures
-          draw();
-        });
-      }
-      // pictures taken a moment after the video started: asked again for the ones that had none
-      for (const [id, p] of state.pics) {
-        if (p.thumb || (p.frames && p.frames.length)) continue;
-        state.tries[id] = (state.tries[id] || 0) + 1;
-        if (state.tries[id] <= 6) state.asked.delete(id); // (a few times, not for ever)
-      }
-      const sig = JSON.stringify(list.map((i) => [i.label, i.url || i.resolve || "", i.name || "", i.thumb || "", i.previewSeg || "", i.t || 0])) + state.pics.size;
+      const sig = JSON.stringify(list.filter((i) => i.audio || (i.yt && (i.yt.quality === "audio" || i.yt.quality === "mp3"))).map((i) => [i.label, i.url || i.resolve || "", i.name || "", i.t || 0]));
       if (sig === state.sig) return;
       state.sig = sig;
       draw();
@@ -218,16 +265,22 @@ function liveMedia(tab, enabled) {
   document.getElementById("mediaClear").addEventListener("click", (e) => {
     e.preventDefault();
     e.stopPropagation();
-    chrome.runtime.sendMessage({ type: "swiftget-clear-tab", tabId: tab.id }, () => {
-      state.sig = null;
-      scanPage();
-      pull();
+    chrome.runtime.sendMessage({ type: "ml-clear-vdh-tab", tabId: tab.id }, () => {
+      void chrome.runtime.lastError;
+      chrome.runtime.sendMessage({ type: "swiftget-clear-tab", tabId: tab.id }, () => {
+        void chrome.runtime.lastError;
+        state.sig = null;
+        const vf = document.getElementById("vdhFrame");
+        if (vf) vf.src = "content/popup.html?r=" + Date.now();
+        scanPage();
+        pull();
+      });
     });
   });
   scanPage();
   pull();
-  setTimeout(pull, 350);
-  setInterval(pull, 1200);
+  setTimeout(pull, 500);
+  setInterval(pull, 2500);
 }
 
 // the list of styles in the add-in's own colours (the browser's own list is blue)
@@ -752,6 +805,7 @@ async function resolveHlsSegments(hlsUrl, referrer) {
 }
 
 function scheduleFrameCapture(g, tab, onCaptured) {
+  return;
   if (!g || !g.key) return;
   if (capturedPics.has(g.key)) {
     onCaptured(capturedPics.get(g.key));
@@ -1006,16 +1060,41 @@ function groupMedia(real, tab, pageName, pics = new Map()) {
   return { videoList, audioList };
 }
 
+let vdhMediaCount = 0;
+function updateVideoTabLabel() {
+  const tabV = document.getElementById("tabVideo");
+  if (!tabV) return;
+  const isAr = document.documentElement.lang === "ar";
+  tabV.textContent = `${isAr ? "فيديو" : "Video"} (${vdhMediaCount})`;
+}
+if (typeof window !== "undefined") {
+  window.addEventListener("message", (ev) => {
+    const d = ev && ev.data;
+    if (!d || d.type !== "ml-vdh-state") return;
+    if (typeof d.count === "number") {
+      vdhMediaCount = d.count;
+      updateVideoTabLabel();
+    }
+    if (typeof d.height === "number") {
+      const vf = document.getElementById("vdhFrame");
+      if (vf) vf.style.height = `${Math.max(220, Math.min(370, d.height))}px`;
+    }
+  });
+}
+
 function showMedia(tab, all, pics = new Map()) {
   const box = document.getElementById("media");
+  const vdhWrap = document.getElementById("vdhWrap");
+  const ytPlBox = document.getElementById("ytPlaylistRow");
   const tabV = document.getElementById("tabVideo");
   const tabA = document.getElementById("tabAudio");
   const real = all.filter((m) => !m.disabled);
   const pageName = (tab.title || "video").replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_").slice(0, 120);
 
   const { videoList, audioList } = groupMedia(real, tab, pageName, pics);
-  tabV.textContent = `Video (${videoList.length})`;
-  tabA.textContent = `Audio (${audioList.length})`;
+  const isAr = document.documentElement.lang === "ar";
+  tabV.textContent = `${isAr ? "فيديو" : "Video"} (${vdhMediaCount})`;
+  tabA.textContent = `${isAr ? "صوت" : "Audio"} (${audioList.length})`;
 
   const send = (item, fileBase, btn) => {
     btn.disabled = true;
@@ -1173,17 +1252,45 @@ function showMedia(tab, all, pics = new Map()) {
       box.appendChild(row);
     });
   };
+  const drawVdhVideo = () => {
+    if (vdhWrap) vdhWrap.hidden = false;
+    if (box) box.hidden = true;
+    if (ytPlBox) {
+      ytPlBox.replaceChildren();
+      if (/youtube\.com/i.test(tab.url || "") && /[?&]list=/.test(tab.url || "")) {
+        const row = document.createElement("div");
+        row.className = "media";
+        const info = document.createElement("div");
+        info.textContent = isAr ? "كل فيديوهات قائمة التشغيل" : "All videos of this playlist";
+        const btn = document.createElement("button");
+        btn.className = "all";
+        btn.textContent = isAr ? "تحميل الكل" : "Download all";
+        btn.addEventListener("click", () =>
+          chrome.runtime.sendMessage({ type: "swiftget-playlist", url: tab.url }, (res) => {
+            btn.textContent = res && res.ok ? (isAr ? "تم الفتح ✔" : "Opened ✔") : (isAr ? "البرنامج مغلق" : "App not running");
+          })
+        );
+        row.append(info, btn);
+        ytPlBox.appendChild(row);
+      }
+    }
+  };
   const show = (which) => {
     stopPlayer();
     tabV.classList.toggle("on", which === "video");
     tabA.classList.toggle("on", which === "audio");
-    if (which === "video") drawVideo();
-    else drawAudio();
+    if (which === "video") {
+      drawVdhVideo();
+    } else {
+      if (vdhWrap) vdhWrap.hidden = true;
+      if (ytPlBox) ytPlBox.replaceChildren();
+      if (box) box.hidden = false;
+      drawAudio();
+    }
   };
   tabV.onclick = () => ((showMedia.which = "video"), show("video"));
   tabA.onclick = () => ((showMedia.which = "audio"), show("audio"));
-  const first = !showMedia.which;
-  if (first || (showMedia.which === "video" && !videoList.length && audioList.length)) showMedia.which = !videoList.length && audioList.length ? "audio" : "video";
+  if (!showMedia.which) showMedia.which = "video";
   show(showMedia.which);
 }
 
@@ -1260,6 +1367,15 @@ init();
     if (sizes[2]) sizes[2].textContent = T.btnAlpha;
     setText("#scaleReset", T.btnReset);
     setText("#secSettings .check > span", T.fullscreen);
+    setText("#blockTitle", ar ? "إخفاء زر التحميل العائم في مواقع محددة" : "Hide floating button on sites");
+    setText("#blockSiteAdd", ar ? "حظر" : "Block");
+    const bi = document.getElementById("blockSiteInput");
+    if (bi) bi.placeholder = ar ? "أدخل رابط أو اسم الموقع..." : "example.com or https://...";
+    const bc = document.getElementById("blockCurrentSite");
+    if (bc && !bc.hidden) {
+      const host = bc.textContent.replace(/^(Block|Unblock|حظر|إلغاء حظر)\s+/i, "");
+      if (host) bc.textContent = bc.dataset.blocked === "1" ? (ar ? `إلغاء حظر ${host}` : `Unblock ${host}`) : (ar ? `حظر ${host}` : `Block ${host}`);
+    }
     setText("#secYoutube > summary", T.ytSum);
     const h3s = document.querySelectorAll("#secYoutube .quick h3");
     if (h3s[0]) h3s[0].textContent = T.ytLinkH3;

@@ -27,6 +27,14 @@
       <output id="bubbleScaleText">100%</output>
     </label>
   </div>
+  <div class="card" style="margin-top:12px">
+    <div style="font-weight:600;margin-bottom:8px">Hide floating download button on specific sites</div>
+    <div style="display:flex;gap:8px;margin-bottom:8px">
+      <input type="text" id="blockSiteInput" placeholder="example.com or https://..." style="flex:1;padding:5px 8px;border:1px solid #d5dbe4;border-radius:6px;font:inherit">
+      <button type="button" id="blockSiteAdd" style="background:#DE3831;color:#fff;border:0;border-radius:6px;padding:5px 12px;cursor:pointer;font:inherit">Block</button>
+    </div>
+    <div id="blockedSitesList" style="display:flex;flex-wrap:wrap;gap:6px"></div>
+  </div>
   <div class="saved" id="saved"></div>
   <p style="text-align:center;color:#6b7686;font-size:12px;letter-spacing:.08em;margin:18px 0 8px">Design: MO.MAGDY</p>
   <script src="options.js"></script>

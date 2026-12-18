@@ -127,9 +127,11 @@
   } catch (_) {}
   // the video button in full screen too (the add-in's window); off: hidden there
   let showInFullscreen = false;
+  let pageDismissed = false;
   const panelAllowed = () =>
     switchedOn &&
     !noButtonHere &&
+    !pageDismissed &&
     panel.enabled !== false &&
     !(panel.skipSites || []).some((s) => hostMatches(location.hostname.toLowerCase(), s));
   // a press of the user (or the same press passed on by early.js), never one a
@@ -137,13 +139,20 @@
   const userPress = (e) => !!e && (e.isTrusted || !!(globalThis.__medialabReplayed && globalThis.__medialabReplayed.has(e)));
   // "Don't show it on this site", and where the user put it on this site
   const SITE = location.hostname.toLowerCase();
+  const siteBlocked = (list) => Array.isArray(list) && list.some((s) => hostMatches(SITE, String(s || "").replace(/^www\./i, "")));
   let noButtonHere = false;
   let sitePlace = null;
   try {
     chrome.storage.local.get({ noButtonSites: [], buttonPlaces: {} }, (o) => {
-      noButtonHere = !!(o && (o.noButtonSites || []).includes(SITE));
+      noButtonHere = siteBlocked(o && o.noButtonSites);
       sitePlace = (o && o.buttonPlaces && o.buttonPlaces[SITE]) || null;
       if (noButtonHere) removeAll();
+    });
+    chrome.storage.onChanged.addListener((ch, area) => {
+      if (area !== "local" || !ch.noButtonSites) return;
+      noButtonHere = siteBlocked(ch.noButtonSites.newValue);
+      if (noButtonHere) removeAll();
+      else place();
     });
   } catch (_) {
     /* storage not reachable: shown, at its usual place */
@@ -974,12 +983,12 @@
     .green .ico path { fill: #1f8a4c; }
     .compact .btn { border-radius: 7px; background: linear-gradient(#F0694A, #D6431F); border-color: #A8341A; }
     .compact .btn:hover, .compact .btn.open { background: linear-gradient(#F5775A, #DC4A27); }
-    .compact #label, .compact .caret, .compact #help { display: none; }
+    .compact #label, .compact .caret { display: none; }
     .compact .part { padding: 4px 7px; }
     .compact .ico { width: 18px; height: 18px; }
     .compact .ico circle { fill: #e4e6ea; }
     .compact .ico path { fill: #D6431F; }
-    .compact #close { padding: 4px 8px; font-size: 13px; border-left-color: rgba(255,255,255,.3); }
+    .compact #reload, .compact #close { padding: 4px 7px; font-size: 13px; border-left-color: rgba(255,255,255,.3); }
     .icon .btn { border-radius: 50%; }
     .icon .part { padding: 5px; }
     .icon #label, .icon .caret, .icon .side { display: none; }
@@ -1056,8 +1065,8 @@
             el("span", { id: "label", text: "Download this video" }),
             el("span", { class: "caret", text: "▼" })
           ),
-          el("span", { class: "side", id: "help", title: "Help", text: "?", tabindex: "0", role: "button", "aria-label": "Help" }),
-          el("span", { class: "side", id: "close", title: "Hide", text: "✕", tabindex: "0", role: "button", "aria-label": "Hide" })
+          el("span", { class: "side", id: "reload", title: "Refresh video qualities", text: "↻", tabindex: "0", role: "button", "aria-label": "Refresh" }),
+          el("span", { class: "side", id: "close", title: "Hide until page reload", text: "✕", tabindex: "0", role: "button", "aria-label": "Hide" })
         ),
         list
       )
@@ -1122,10 +1131,26 @@
         }
       });
     };
-    press("help", () => {
-      b.help = !b.help;
+    press("reload", () => {
+      clearTimeout(b.retryTimer);
+      b.retryCount = 0;
+      const t = b.video;
+      const link = ownLink(t) || (TOP && isMain(t) && !isAudioTarget(t) ? cleanLink(location.href) : "");
+      b.own = null;
+      b.ownFor = "";
+      b.asked = "";
+      b.help = false;
       b.open = true;
-      renderOne(b);
+      renderOne(b, T("Refreshing video qualities…", "جاري تحديث الجودات…"));
+      safeSend({ type: "swiftget-forget-video", link, page: TOP ? location.href : "" }, () => {
+        void chrome.runtime.lastError;
+        safeSend({ type: "swiftget-media-request" }, (res) => {
+          if (!chrome.runtime.lastError && res) update(res);
+          const fresh = itemsOf(b).filter((i) => !i.disabled);
+          if (fresh.length > 1 || fresh.some((i) => i.yt)) renderOne(b);
+          else lookUp(b);
+        });
+      });
     });
     press("close", () => hideNow(b));
     // the keyboard: Enter / Space opens it like a click
@@ -1374,6 +1399,7 @@
     );
   }
   function collectFramesFrom(getVideo, id, stillWanted) {
+    return;
     const frames = [];
     let n = 0;
     const timer = setInterval(() => {
@@ -1510,29 +1536,18 @@
   // its X: it goes away now and comes back, as new (everything is looked up again), the next
   // time the mouse is on a video
   function hideNow(b) {
-    const t = b.video;
     clearTimeout(b.prefetch);
-    const link = ownLink(t) || (TOP && isMain(t) && !isAudioTarget(t) ? cleanLink(location.href) : "");
-    hiddenTarget = t;
+    clearTimeout(b.retryTimer);
+    pageDismissed = true;
+    hiddenTarget = null;
     hiddenLeft = false;
     cur = null;
-    b.own = null;
-    b.ownFor = "";
-    b.loading = false;
-    b.open = false;
-    b.help = false;
-    b.asked = "";
-    b.lastOkAt = 0;
-    b.host.style.display = "none";
-    try {
-      safeSend({ type: "swiftget-forget-video", link, page: TOP ? location.href : "" }, () => void chrome.runtime.lastError);
-    } catch (_) {
-      /* add-in reloading */
-    }
+    removeAll();
   }
 
   // everything starts again (the add-in was switched off and on): like a fresh page
   function resetAll() {
+    pageDismissed = false;
     removeAll();
     hiddenTarget = null;
     hiddenLeft = false;
@@ -1629,6 +1644,7 @@
         b[1].t - a[1].t
     );
     const g = pool[0][1];
+    if (pref && pref.strictGrid && prefTokens.length > 0 && !g.yt && g.matchScore === 0) return [];
     const high = (i) => {
       const m = /(\d{3,4})p/i.exec((i.yt && i.yt.quality) || i.label || "");
       return m ? Number(m[1]) : 0;
@@ -1652,15 +1668,22 @@
     }
     const vidEl = b.video && b.video.tagName === "VIDEO" ? b.video : b.video && b.video.querySelector ? b.video.querySelector("video") : null;
     const dsrc = vidEl ? directSrc(vidEl) : "";
+    const cardBox = isCard(b.video) ? b.video : cardBoxOf(b.video) || singleVideoContainer(b.video) || b.video;
+    const ownHref = ownLink(b.video) || (b.video && b.video.href) || "";
+    const domKeys = extractDomKeys(cardBox, vidEl, ownHref, vidEl && vidEl.poster ? vidEl.poster : "");
+    const urlTokens = extractUrlTokens(ownHref || (isMain(b.video) ? location.href : ""));
+    const allTokens = [...new Set([...domKeys, ...urlTokens])];
+    const strictGrid = isCard(b.video) || (!isMain(b.video) && !isAudioTarget(b.video));
     const pref = {
       src: dsrc,
-      tokens: extractUrlTokens(ownLink(b.video) || (b.video && b.video.href) || location.href),
+      tokens: allTokens,
       metaId: b.metaId || "",
+      strictGrid,
     };
     if (b.own) return shape(b.own, pref);
     // the sound of the page: the sound files it opened
     if (isAudioTarget(b.video)) return audioItems();
-    // a card: match its direct video src or streams opened since mouse entered
+    // a card: match its direct video src, exact ID/UUID tokens across captured items, or fresh streams
     if (isCard(b.video)) {
       if (dsrc && !ownLink(b.video)) {
         const hit = items.filter((i) => !i.disabled && i.url && (i.url === dsrc || i.url.split("?")[0] === dsrc.split("?")[0]));
@@ -1668,7 +1691,11 @@
         const ext = (/\.([a-z0-9]{2,4})(\?|#|$)/i.exec(dsrc) || [])[1] || "mp4";
         return [{ label: `Video · ${ext.toUpperCase()}`, sub: dsrc, url: dsrc, ext }];
       }
-      const fresh = items.filter((i) => !i.disabled && (i.t || 0) >= b.since - 1500);
+      if (allTokens.length) {
+        const byTok = shape(items, pref);
+        if (byTok.length) return byTok;
+      }
+      const fresh = items.filter((i) => !i.disabled && (i.t || 0) >= b.since - 250);
       return fresh.length ? shape(fresh, pref) : [];
     }
     // the page's own video only: a player that shows another video (a
@@ -1696,6 +1723,13 @@
     const hover = !isMain(b.video) && !isAudioTarget(b.video);
     const asked = videoKey(b.video);
     b.asked = asked;
+    const vidEl = b.video && b.video.tagName === "VIDEO" ? b.video : b.video && b.video.querySelector ? b.video.querySelector("video") : null;
+    const cardBox = isCard(b.video) ? b.video : cardBoxOf(b.video) || singleVideoContainer(b.video) || b.video;
+    const ownHref = ownLink(b.video) || (b.video && b.video.href) || "";
+    const reqTokens = [...new Set([
+      ...extractDomKeys(cardBox, vidEl, ownHref, vidEl && vidEl.poster ? vidEl.poster : ""),
+      ...extractUrlTokens(ownHref || (isMain(b.video) ? location.href : "")),
+    ])];
     renderOne(b, quiet ? undefined : "Looking for the video qualities…");
     safeSend(
       // its own post / video link, or its own file; the page only when
@@ -1709,6 +1743,7 @@
         // mouse came to it, are this video; the page around it is not
         hover,
         since: b.since || 0,
+        tokens: reqTokens,
         feed: TOP && inFeed(),
         src: directSrc(b.video),
         frame: !TOP,
@@ -1729,11 +1764,52 @@
           b.open = false;
           return renderOne(b);
         }
-        b.own = res.items || [];
-        b.ownFor = asked;
+        const got = res.items || [];
+        const usableGot = got.filter((i) => !i.disabled);
+        const maxH = Math.max(0, ...usableGot.map((i) => {
+          const m = /(\d{3,4})p/i.exec(i.label || i.url || "");
+          return m ? Number(m[1]) : 0;
+        }));
+        const lowSingle = usableGot.length === 1 && !usableGot[0].yt && maxH > 0 && maxH <= 360;
+        if (lowSingle) {
+          // Don't lock b.own to a single 240p/360p child stream; let live media updates upgrade it automatically
+          b.own = null;
+          b.ownFor = "";
+        } else {
+          b.own = got;
+          b.ownFor = asked;
+        }
         renderOne(b);
+        if (b.open && lowSingle) scheduleQualityAutoRetry(b);
       }
     );
+  }
+
+  function scheduleQualityAutoRetry(b) {
+    clearTimeout(b.retryTimer);
+    if (!b.open || b.loading) return;
+    const usable = itemsOf(b).filter((i) => !i.disabled);
+    if (!usable.length || usable.some((i) => i.yt)) return;
+    const maxH = Math.max(0, ...usable.map((i) => {
+      const m = /(\d{3,4})p/i.exec(i.label || "");
+      return m ? Number(m[1]) : 0;
+    }));
+    const looksLowSingle = usable.length === 1 && maxH > 0 && maxH <= 360;
+    if (!looksLowSingle) {
+      b.retryCount = 0;
+      return;
+    }
+    const tries = b.retryCount || 0;
+    if (tries >= 4) return;
+    b.retryCount = tries + 1;
+    b.retryTimer = setTimeout(() => {
+      if (dead || !b.open) return;
+      safeSend({ type: "swiftget-media-request" }, (res) => {
+        if (!chrome.runtime.lastError && res) update(res);
+        renderOne(b);
+        scheduleQualityAutoRetry(b);
+      });
+    }, 650 + tries * 450);
   }
 
   function clicked(b) {
@@ -1746,7 +1822,9 @@
     if (!list.length && !b.loading) return lookUp(b);
     b.help = false;
     b.open = !b.open;
+    b.retryCount = 0;
     renderOne(b);
+    if (b.open) scheduleQualityAutoRetry(b);
   }
 
   // The app is closed: offer to open it, then do what the user wanted.

@@ -436,6 +436,13 @@ pub async fn restore_ffmpeg(client: &reqwest::Client) -> bool {
 pub async fn update_all(client: reqwest::Client, data_dir: PathBuf) {
     yt_dlp(&client, &data_dir).await;
     restore_ffmpeg(&client).await;
+    // Ensure a JS runtime (QuickJS-NG ~1.5 MB) is ready for YouTube on PCs without Deno/Node
+    if cfg!(windows) && installed_js_runtime().is_none() && bundled("qjs").is_none() {
+        if let Some(dir) = writable_dir("qjs") {
+            let url = format!("https://github.com/quickjs-ng/quickjs/releases/download/{QJS_VERSION}/qjs-windows-x86_64.exe");
+            let _ = download(&client, &url, &dir.join(exe("qjs")), QJS_SHA256).await;
+        }
+    }
     ffmpeg_cleanup();
     aria2_cleanup();
     // leftovers of earlier updates

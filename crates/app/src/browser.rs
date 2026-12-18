@@ -105,21 +105,7 @@ fn detect() -> Vec<Browser> {
 /// missing or was changed (an antivirus, a half-finished copy...), the
 /// browser says "files missing or unreadable" and won't load it, so the
 /// folder is put back in order from this copy first.
-const EXTENSION_FILES: &[(&str, &[u8])] = &[
-    ("background.js", include_bytes!("../../../extension/background.js")),
-    ("early.js", include_bytes!("../../../extension/early.js")),
-    ("hook.js", include_bytes!("../../../extension/hook.js")),
-    ("content.js", include_bytes!("../../../extension/content.js")),
-    ("yt-core.js", include_bytes!("../../../extension/yt-core.js")),
-    ("popup.html", include_bytes!("../../../extension/popup.html")),
-    ("popup.js", include_bytes!("../../../extension/popup.js")),
-    ("options.html", include_bytes!("../../../extension/options.html")),
-    ("options.js", include_bytes!("../../../extension/options.js")),
-    ("icons/icon16.png", include_bytes!("../../../extension/icons/icon16.png")),
-    ("icons/icon32.png", include_bytes!("../../../extension/icons/icon32.png")),
-    ("icons/icon48.png", include_bytes!("../../../extension/icons/icon48.png")),
-    ("icons/icon128.png", include_bytes!("../../../extension/icons/icon128.png")),
-];
+include!(concat!(env!("OUT_DIR"), "/extension_files.rs"));
 const MANIFEST: &[u8] = include_bytes!("../../../extension/manifest.json");
 const MANIFEST_FIREFOX: &[u8] = include_bytes!("../../../extension/manifest.firefox.json");
 
@@ -181,7 +167,7 @@ pub(crate) fn repair_extension() -> bool {
                 if let Ok(rd) = std::fs::read_dir(&d) {
                     for e in rd.flatten() {
                         let n = e.file_name().to_string_lossy().to_string();
-                        let known = n == "icons" || n == "manifest.json" || n == "token.json" || EXTENSION_FILES.iter().any(|(f, _)| *f == n);
+                        let known = n == "icons" || n == "manifest.json" || n == "token.json" || EXTENSION_FILES.iter().any(|(f, _)| *f == n || f.split('/').next() == Some(n.as_str()));
                         if !known {
                             let p = e.path();
                             let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
