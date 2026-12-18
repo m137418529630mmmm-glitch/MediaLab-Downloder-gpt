@@ -458,8 +458,8 @@ fn run() -> anyhow::Result<()> {
         // the main window opens immediately right after install/update
         let dir = data_dir.clone();
         std::thread::spawn(move || {
-            browser::prepare_extension_folders();
             nativehost::install(&dir);
+            browser::prepare_extension_folders();
         });
         got.map(|(srv, _)| srv)
     };
