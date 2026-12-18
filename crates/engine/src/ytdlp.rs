@@ -904,6 +904,9 @@ fn run_ytdlp(tool: &Path, page_url: &str, cookie_file: Option<&Path>, referer: O
             .trim_start_matches("ERROR:")
             .trim()
             .to_string();
+        if js.is_some() && line.to_ascii_lowercase().contains("no such option") && line.contains("--js-runtimes") {
+            return run_ytdlp(tool, page_url, cookie_file, referer, None, false);
+        }
         bail!("{line}");
     }
     serde_json::from_slice(&stdout).context("yt-dlp returned something unexpected")
@@ -1142,7 +1145,7 @@ fn resolve_now(page_url: &str, cookies: Option<&[BrowserCookie]>, referer: Optio
         match first {
             Ok(v) => {
                 let info_check = build_options(&v);
-                let has_sized_mp4 = info_check.options.iter().any(|o| !o.hls && o.ext == "mp4" && o.size > 0);
+                let has_sized_mp4 = info_check.options.iter().any(|o| o.ext == "mp4" && o.size > 0);
                 if has_sized_mp4 {
                     return Ok(v);
                 }

@@ -454,11 +454,13 @@ fn run() -> anyhow::Result<()> {
                 let _ = s.save(&path);
             }
         }
-        browser::prepare_extension_folders();
-        // the browser's helper (no port in the browser): on its own thread,
-        // nothing at start waits for it
+        // prepare extension folders & browser helper on a background thread so
+        // the main window opens immediately right after install/update
         let dir = data_dir.clone();
-        std::thread::spawn(move || nativehost::install(&dir));
+        std::thread::spawn(move || {
+            browser::prepare_extension_folders();
+            nativehost::install(&dir);
+        });
         got.map(|(srv, _)| srv)
     };
     let _ = &token;
