@@ -1527,10 +1527,10 @@
   function prefetchLater(b) {
     const t = b.video;
     clearTimeout(b.prefetch);
-    if (isAudioTarget(t) || isMain(t)) return;
+    if (isAudioTarget(t) || isMain(t) || /(^|\.)youtube\.com$/i.test(location.hostname)) return;
     b.prefetch = setTimeout(() => {
       if (b.video === t && !b.own && !b.loading && !b.open && connected(t)) lookUp(b, "", true);
-    }, 450);
+    }, 900);
   }
 
   // its X: it goes away now and comes back, as new (everything is looked up again), the next

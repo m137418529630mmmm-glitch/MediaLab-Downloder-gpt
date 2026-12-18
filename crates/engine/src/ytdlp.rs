@@ -851,11 +851,49 @@ fn ytdlp_command(tool: &Path) -> Command {
 }
 
 fn run_ytdlp(tool: &Path, page_url: &str, cookie_file: Option<&Path>, referer: Option<&str>, js: Option<&(&str, PathBuf)>, extra_clients: bool) -> anyhow::Result<Value> {
+    use std::io::Read;
+    use std::process::Stdio;
     let mut cmd = ytdlp_command(tool);
-    cmd.args(resolve_args_with(page_url, cookie_file, referer, js, extra_clients));
-    let out = cmd.output().context("could not start yt-dlp")?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
+    cmd.args(resolve_args_with(page_url, cookie_file, referer, js, extra_clients))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().context("could not start yt-dlp")?;
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let t_out = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = out_pipe.take() {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let t_err = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = err_pipe.take() {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    bail!("yt-dlp timed out");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(e).context("could not wait for yt-dlp"),
+        }
+    };
+    let stdout = t_out.join().unwrap_or_default();
+    let stderr = t_err.join().unwrap_or_default();
+    if !status.success() {
+        let err = String::from_utf8_lossy(&stderr);
         let line = err
             .lines()
             .rev()
@@ -868,7 +906,7 @@ fn run_ytdlp(tool: &Path, page_url: &str, cookie_file: Option<&Path>, referer: O
             .to_string();
         bail!("{line}");
     }
-    serde_json::from_slice(&out.stdout).context("yt-dlp returned something unexpected")
+    serde_json::from_slice(&stdout).context("yt-dlp returned something unexpected")
 }
 
 fn needs_login(msg: &str) -> bool {
@@ -1033,7 +1071,7 @@ pub fn resolve_for(page_url: &str, cookies: Option<&[BrowserCookie]>, referer: O
 static RESULTS: std::sync::Mutex<Vec<(String, std::time::Instant, YtInfo)>> = std::sync::Mutex::new(Vec::new());
 const KEEP_RESULTS: Duration = Duration::from_secs(10 * 60);
 
-fn cached(page_url: &str) -> Option<YtInfo> {
+pub fn cached(page_url: &str) -> Option<YtInfo> {
     let mut list = RESULTS.lock().unwrap_or_else(|p| p.into_inner());
     list.retain(|(_, at, _)| at.elapsed() < KEEP_RESULTS);
     list.iter().find(|(u, _, _)| u == page_url).map(|(_, _, i)| i.clone())
@@ -1068,34 +1106,64 @@ fn resolve_now(page_url: &str, cookies: Option<&[BrowserCookie]>, referer: Optio
     let page_url = kids.as_deref().unwrap_or(page_url);
     let run = |tool: &Path, js: Option<&(&str, PathBuf)>, extra: bool| with_cookies(page_url, cookies, |file| run_ytdlp(tool, page_url, file, referer, js, extra));
     let found = tool.and_then(|tool| {
-        if is_youtube(page_url) {
-            if let Some(js) = crate::tools::js_runtime() {
-                let needs_embedded = NEEDS_JS.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|u| u == page_url);
-                if needs_embedded {
-                    return run(&tool, Some(&js), true);
-                }
-                // Fast default YouTube client with JS runtime (direct MP4 + sizes + subtitles)
-                match run(&tool, Some(&js), false) {
-                    Ok(v) => return Ok(v),
-                    Err(e) if only_with_js(&format!("{e:#}")) => {
-                        // Made-for-kids or restricted videos: retry with web_embedded fallback and cache it
-                        let r = run(&tool, Some(&js), true);
-                        if r.is_ok() {
-                            let mut list = NEEDS_JS.lock().unwrap_or_else(|p| p.into_inner());
-                            if !list.iter().any(|u| u == page_url) {
-                                list.push(page_url.to_string());
-                                if list.len() > 200 {
-                                    list.remove(0);
-                                }
-                            }
-                        }
-                        return r.or(Err(e));
-                    }
-                    Err(e) => return Err(e),
+        if !is_youtube(page_url) {
+            return run(&tool, None, false);
+        }
+        let known_js = NEEDS_JS.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|u| u == page_url);
+        let mark_js = || {
+            let mut list = NEEDS_JS.lock().unwrap_or_else(|p| p.into_inner());
+            if !list.iter().any(|u| u == page_url) {
+                list.push(page_url.to_string());
+                if list.len() > 200 {
+                    list.remove(0);
                 }
             }
+        };
+        // Fast JIT runtime (Deno or Node): use directly on YouTube (1-2s, full sizes & subtitles)
+        if let Some(fast_js) = crate::tools::fast_js_runtime() {
+            if known_js {
+                return run(&tool, Some(&fast_js), true);
+            }
+            return match run(&tool, Some(&fast_js), false) {
+                Ok(v) => Ok(v),
+                Err(e) if only_with_js(&format!("{e:#}")) => {
+                    let r = run(&tool, Some(&fast_js), true);
+                    if r.is_ok() {
+                        mark_js();
+                    }
+                    r.or(Err(e))
+                }
+                Err(e) => Err(e),
+            };
         }
-        run(&tool, None, false)
+        // No Deno/Node (QuickJS interpreter only): try fast no-JS first (1-2s),
+        // and only run QuickJS if this video actually needs it (error or missing direct MP4 sizes)
+        let first = if known_js { Err(anyhow!("needs the JavaScript engine")) } else { run(&tool, None, false) };
+        match first {
+            Ok(v) => {
+                let info_check = build_options(&v);
+                let has_sized_mp4 = info_check.options.iter().any(|o| !o.hls && o.ext == "mp4" && o.size > 0);
+                if has_sized_mp4 {
+                    return Ok(v);
+                }
+                if let Some(qjs) = crate::tools::js_runtime() {
+                    if let Ok(v2) = run(&tool, Some(&qjs), false) {
+                        mark_js();
+                        return Ok(v2);
+                    }
+                }
+                Ok(v)
+            }
+            Err(e) if known_js || only_with_js(&format!("{e:#}")) => {
+                let Some(qjs) = crate::tools::js_runtime() else { return Err(e) };
+                let r = run(&tool, Some(&qjs), false).or_else(|_| run(&tool, Some(&qjs), true));
+                if r.is_ok() {
+                    mark_js();
+                }
+                r.or(Err(e))
+            }
+            Err(e) => Err(e),
+        }
     });
     let mut info = match (found, &drive) {
         (Ok(json), _) => build_options(&json),

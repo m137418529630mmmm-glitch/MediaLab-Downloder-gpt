@@ -543,7 +543,7 @@ fn time_to_tell_old_addon() -> bool {
 
 /// Video look-ups running now (each one is a yt-dlp process).
 static RESOLVING: AtomicUsize = AtomicUsize::new(0);
-const MAX_RESOLVING: usize = 3;
+const MAX_RESOLVING: usize = 8;
 
 fn handle(mut req: Request, door: Door, config: &impl Fn() -> String, on_event: &impl Fn(ApiEvent)) {
     // never answer CORS preflights: web pages must not reach this API
@@ -753,6 +753,12 @@ fn handle(mut req: Request, door: Door, config: &impl Fn() -> String, on_event: 
             };
             if !is_http(&r.url) {
                 return reply(req, 400, r#"{"error":"not a web address"}"#);
+            }
+            if let Some(info) = swiftget_engine::ytdlp::cached(&r.url) {
+                let body = serde_json::json!({
+                    "ok": true, "title": info.title, "site": info.site, "options": info.options, "subtitles": info.subtitles
+                });
+                return reply(req, 200, &body.to_string());
             }
             if RESOLVING.fetch_add(1, Ordering::SeqCst) >= MAX_RESOLVING {
                 RESOLVING.fetch_sub(1, Ordering::SeqCst);

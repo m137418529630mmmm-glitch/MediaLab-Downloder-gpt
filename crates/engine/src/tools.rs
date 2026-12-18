@@ -383,6 +383,10 @@ pub fn js_runtime() -> Option<(&'static str, PathBuf)> {
 /// Deno or Node.js installed on the computer (found where their own setups
 /// put them; a program started from the desktop may not have them on its
 /// PATH).
+pub fn fast_js_runtime() -> Option<(&'static str, PathBuf)> {
+    installed_js_runtime()
+}
+
 fn installed_js_runtime() -> Option<(&'static str, PathBuf)> {
     let path: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
     let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
