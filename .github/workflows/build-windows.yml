@@ -38,12 +38,24 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git clone -q --depth 1 --branch "$FFMPEG_TAG" https://github.com/FFmpeg/FFmpeg ffmpeg-src
+          retry_clone() {
+            local tag="$1" url="$2" dir="$3"
+            for attempt in 1 2 3 4 5; do
+              rm -rf "$dir"
+              if git -c http.version=HTTP/1.1 clone -q --depth 1 --branch "$tag" "$url" "$dir"; then
+                return 0
+              fi
+              echo "Clone $url failed (attempt $attempt/5), retrying..."
+              sleep $((attempt * 5))
+            done
+            return 1
+          }
+          retry_clone "$FFMPEG_TAG" https://github.com/FFmpeg/FFmpeg ffmpeg-src
           test "$(git -C ffmpeg-src rev-parse HEAD)" = "$FFMPEG_COMMIT"
-          curl -sSfL -o lame.tar.gz "$LAME_URL"
+          curl -sSfL --retry 5 --retry-delay 5 --retry-all-errors -o lame.tar.gz "$LAME_URL"
           echo "$LAME_SHA256  lame.tar.gz" | sha256sum -c -
           tar xzf lame.tar.gz
-          git clone -q --depth 1 --branch "$OPENH264_TAG" https://github.com/cisco/openh264 openh264-src
+          retry_clone "$OPENH264_TAG" https://github.com/cisco/openh264 openh264-src
           test "$(git -C openh264-src rev-parse HEAD)" = "$OPENH264_COMMIT"
       - name: Build FFmpeg (must succeed)
         shell: bash

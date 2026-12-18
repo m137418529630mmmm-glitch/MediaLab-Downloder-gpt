@@ -2159,10 +2159,14 @@ async function resolveOneVideoRaw(msg, tab) {
   // a player in a frame (Dailymotion, news sites...): what was found for the
   // whole page (its qualities, its streams) is what this player plays
   if (msg.frame && tab) {
+    const early = (await itemsForTab(tab.id)).filter((i) => !i.disabled);
+    if (early.length) return { items: early };
     if (!msg.page && !isYoutube(tab.url)) {
       await resolvePage(tab.id, tab.url).catch(() => {});
-      // it may have been started already (the player was seen): wait for it
-      for (let i = 0; i < 180; i++) {
+      // it may have been started already (the player was seen): wait up to 25s
+      for (let i = 0; i < 50; i++) {
+        const ready = (await itemsForTab(tab.id)).filter((i) => !i.disabled);
+        if (ready.length) return { items: ready };
         const { res } = await readTab(tab.id);
         if (!res || !res.resolving) break;
         await new Promise((r) => setTimeout(r, 500));
