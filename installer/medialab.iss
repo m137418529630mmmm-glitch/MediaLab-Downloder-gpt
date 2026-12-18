@@ -227,8 +227,8 @@ Root: HKCU; Subkey: "Software\Classes\magnet\shell\open\command"; ValueType: str
 
 [Run]
 Filename: "{app}\{#MyAppExe}"; Description: "{cm:RunNow}"; Flags: nowait postinstall skipifsilent
-; after any silent/automatic update: always open the new version immediately
-Filename: "{app}\{#MyAppExe}"; Parameters: "--restarted"; Flags: nowait skipifnotsilent
+; after an automatic update: start the new version again
+Filename: "{app}\{#MyAppExe}"; Flags: nowait; Check: IsAutoUpdate
 
 
 [UninstallRun]

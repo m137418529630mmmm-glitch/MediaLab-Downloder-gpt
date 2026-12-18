@@ -112,35 +112,23 @@ const MANIFEST_FIREFOX: &[u8] = include_bytes!("../../../extension/manifest.fire
 /// Every file of the extension in `dir`, as it came with the program (only
 /// what differs is written). false = it could not be written there.
 pub(crate) fn put_extension(dir: &Path, firefox: bool) -> bool {
-    put_extension_inner(dir, firefox, false)
-}
-
-fn put_extension_inner(dir: &Path, firefox: bool, force: bool) -> bool {
     let manifest = if firefox { MANIFEST_FIREFOX } else { MANIFEST };
-    let token = crate::api::TOKEN.get().cloned().unwrap_or_default();
-    let port = crate::api::MAIN_PORT.load(std::sync::atomic::Ordering::Relaxed);
-    let stamp = format!("{}|{}|{}|{}", env!("CARGO_PKG_VERSION"), if firefox { "ff" } else { "cr" }, port, token);
-    let stamp_path = dir.join(".medialab-ready");
-    if !force
-        && dir.join("manifest.json").is_file()
-        && (token.is_empty() || dir.join("token.json").is_file())
-        && std::fs::read_to_string(&stamp_path).map(|v| v == stamp).unwrap_or(false)
-    {
-        return true;
-    }
     // the program's secret key: an add-in loaded from this folder reads it
     // and shows it with every request (other programs don't get in)
-    let key = format!("{{\"token\":\"{token}\",\"port\":{port}}}\n");
-    let mut all: Vec<(&str, &[u8])> = Vec::with_capacity(EXTENSION_FILES.len() + 2);
+    let key = format!(
+        "{{\"token\":\"{}\",\"port\":{}}}\n",
+        crate::api::TOKEN.get().cloned().unwrap_or_default(),
+        crate::api::MAIN_PORT.load(std::sync::atomic::Ordering::Relaxed)
+    );
+    let mut all: Vec<(&str, &[u8])> = EXTENSION_FILES.to_vec();
+    all.push(("manifest.json", manifest));
     if crate::api::TOKEN.get().is_some() {
         all.push(("token.json", key.as_bytes()));
     }
-    all.push(("manifest.json", manifest));
-    all.extend_from_slice(EXTENSION_FILES);
     let mut ok = true;
     for (name, data) in all {
         let path = dir.join(name);
-        if !force && std::fs::read(&path).map(|have| have == data).unwrap_or(false) {
+        if std::fs::read(&path).map(|have| have == data).unwrap_or(false) {
             continue;
         }
         if let Some(parent) = path.parent() {
@@ -152,9 +140,6 @@ fn put_extension_inner(dir: &Path, firefox: bool, force: bool) -> bool {
             let _ = std::fs::remove_file(&tmp);
             ok = false;
         }
-    }
-    if ok {
-        let _ = std::fs::write(&stamp_path, stamp.as_bytes());
     }
     ok
 }
@@ -189,7 +174,7 @@ pub(crate) fn repair_extension() -> bool {
                         }
                     }
                 }
-                ok &= put_extension_inner(&d, firefox, true);
+                ok &= put_extension(&d, firefox);
             }
         }
     }
@@ -407,27 +392,14 @@ pub(crate) fn wire(ui: &Ui) {
             }
         });
     }
-    d.on_test_link(|| {
-        std::thread::spawn(|| {
-            let report = link_report();
-            rfd::MessageDialog::new()
-                .set_title("MediaLab Downloader")
-                .set_description(crate::breakable(&report))
-                .set_buttons(rfd::MessageButtons::Ok)
-                .show();
-        });
-    });
+    d.on_test_link(|| crate::message(&link_report()));
     {
         d.on_repair(move || {
-            let ok_msg = t("The add-in's files were put back. It starts again by itself within a minute (or click Reload on it in the browser's extensions page).");
-            let err_msg = t("Some files of the add-in could not be written. Close the browser and click \"Repair the add-in\" again.");
-            std::thread::spawn(move || {
-                let ok = repair_extension();
-                rfd::MessageDialog::new()
-                    .set_title("MediaLab Downloader")
-                    .set_description(crate::breakable(if ok { &ok_msg } else { &err_msg }))
-                    .set_buttons(rfd::MessageButtons::Ok)
-                    .show();
+            let ok = repair_extension();
+            crate::message(&if ok {
+                t("The add-in's files were put back. It starts again by itself within a minute (or click Reload on it in the browser's extensions page).")
+            } else {
+                t("Some files of the add-in could not be written. Close the browser and click \"Repair the add-in\" again.")
             });
         });
     }

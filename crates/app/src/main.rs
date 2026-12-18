@@ -454,13 +454,11 @@ fn run() -> anyhow::Result<()> {
                 let _ = s.save(&path);
             }
         }
-        // prepare extension folders & browser helper on a background thread so
-        // the main window opens immediately right after install/update
+        browser::prepare_extension_folders();
+        // the browser's helper (no port in the browser): on its own thread,
+        // nothing at start waits for it
         let dir = data_dir.clone();
-        std::thread::spawn(move || {
-            nativehost::install(&dir);
-            browser::prepare_extension_folders();
-        });
+        std::thread::spawn(move || nativehost::install(&dir));
         got.map(|(srv, _)| srv)
     };
     let _ = &token;
@@ -1924,44 +1922,26 @@ fn wire_add(ui: &Ui) {
     }
     {
         let w = add.as_weak();
-        let browse_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
         add.on_browse(move || {
             let Some(d) = w.upgrade() else { return };
-            if browse_open.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                return;
-            }
             let current = PathBuf::from(d.get_save_as().as_str());
-            let w2 = w.clone();
-            let flag = browse_open.clone();
-            // Run the native Save As picker on its own STA thread so it never
-            // blocks Slint's event loop or deadlocks if the background pre-download finishes.
-            std::thread::spawn(move || {
-                let mut dlg = rfd::FileDialog::new();
-                if let Some(dir) = current.parent().filter(|p| p.exists()) {
-                    dlg = dlg.set_directory(dir);
-                }
-                if let Some(name) = current.file_name() {
-                    dlg = dlg.set_file_name(name.to_string_lossy());
-                }
-                if let Some(ext) = current.extension().map(|e| e.to_string_lossy().into_owned()).filter(|e| !e.is_empty()) {
-                    dlg = dlg.add_filter(ext.to_ascii_uppercase(), &[ext.as_str()]).add_filter("*", &["*"]);
-                }
-                let picked = dlg.save_file();
-                flag.store(false, std::sync::atomic::Ordering::SeqCst);
-                if let Some(p) = picked {
-                    let suggested = current.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    let name = p.file_name().map(|n| with_extension_of(&n.to_string_lossy(), &suggested)).unwrap_or_default();
-                    let p = p.with_file_name(name);
-                    let path_str = p.display().to_string();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(d) = w2.upgrade() {
-                            if d.window().is_visible() {
-                                d.set_save_as(path_str.into());
-                            }
-                        }
-                    });
-                }
-            });
+            let mut dlg = crate::winfx::file_box();
+            if let Some(dir) = current.parent().filter(|p| p.exists()) {
+                dlg = dlg.set_directory(dir);
+            }
+            if let Some(name) = current.file_name() {
+                dlg = dlg.set_file_name(name.to_string_lossy());
+            }
+            // Windows adds the file's own extension when a name is typed without it
+            if let Some(ext) = current.extension().map(|e| e.to_string_lossy().into_owned()).filter(|e| !e.is_empty()) {
+                dlg = dlg.add_filter(ext.to_ascii_uppercase(), &[ext.as_str()]).add_filter("*", &["*"]);
+            }
+            if let Some(p) = dlg.save_file() {
+                let suggested = current.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let name = p.file_name().map(|n| with_extension_of(&n.to_string_lossy(), &suggested)).unwrap_or_default();
+                let p = p.with_file_name(name);
+                d.set_save_as(p.display().to_string().into());
+            }
         });
     }
     {
