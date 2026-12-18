@@ -2491,7 +2491,7 @@
     const now = Date.now();
     const b = theBubble;
     // the one being worked with stays, even when the page took its video away
-    if (b && b.video && (b.open || b.loading || b.hovered) && b.video !== hiddenTarget) {
+    if (b && b.video && (b.open || b.hovered || (b.loading && (!cur || cur === b.video))) && b.video !== hiddenTarget) {
       if (targetAlive(b.video)) return b.video;
       if (b.lastRect) {
         b.ghost = !connected(b.video);

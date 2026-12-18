@@ -1505,8 +1505,20 @@ function wantedOnly(list) {
   let audio = real.filter(isAudio);
   const plain = video.filter((i) => !/VP9|VP8|AV1|HEVC|H\.265/.test(codec(i)) && !/^(webm|mkv|ogv|flv)$/.test(ext(i)));
   if (plain.length) video = plain;
+  const nonTs = video.filter((i) => ext(i) !== "ts");
+  if (nonTs.length) video = nonTs;
   const upTo1080 = video.filter((i) => !high(i) || high(i) <= 1080);
   if (upTo1080.length) video = upTo1080;
+  // Keep at most 1 format per resolution (preferring MP4 / known size)
+  const seenH = new Set();
+  video = video.filter((i) => {
+    const h = high(i);
+    if (!h) return true;
+    const key = (i.family || "") + ":" + h;
+    if (seenH.has(key)) return false;
+    seenH.add(key);
+    return true;
+  });
   const mp3 = audio.filter((i) => ext(i) === "mp3" || (i.yt && i.yt.quality === "mp3"));
   if (mp3.length) audio = mp3;
   return [...video, ...audio, ...rest];
