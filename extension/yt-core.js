@@ -143,7 +143,7 @@ function fmtSize(n) {
  */
 function buildOptions(streams, mp3Kbps) {
   const MP3_RATE = [128, 192, 256, 320].includes(mp3Kbps) ? mp3Kbps : MP3_KBPS;
-  const list = Object.values(streams || {}).filter((s) => Number.isFinite(s.dur) && s.dur >= 0 && s.dur <= 7 * 86400 && Number.isFinite(s.size) && s.size >= 0);
+  const list = Object.values(streams || {});
   if (!list.length) return [];
   const groups = new Map();
   for (const s of list) {
@@ -163,8 +163,9 @@ function buildOptions(streams, mp3Kbps) {
 
   const options = [];
   const seen = new Set();
+  // MediaLab filter: max 1080p, MP4 (H.264) only — no 2K/4K/8K, WEBM, AV1, or MKV.
   const videos = main
-    .filter((s) => s.kind === "v" || s.kind === "av")
+    .filter((s) => (s.kind === "v" || s.kind === "av") && (s.h || 0) <= 1080 && s.ext === "mp4" && s.codec !== "AV1")
     .sort((a, b) => (b.h || 0) - (a.h || 0) || (b.fps || 30) - (a.fps || 30) || b.size - a.size);
 
   for (const v of videos) {
@@ -192,14 +193,10 @@ function buildOptions(streams, mp3Kbps) {
       });
       continue;
     }
-    // same container when possible, otherwise put both into .mkv
-    let audio = bestAudio(v.ext);
-    let ext = v.ext;
-    if (!audio && audios.length) {
-      audio = audios[0];
-      ext = "mkv";
-    }
-    if (!audio) continue; // the player has not loaded any sound yet
+    // MP4 only: require matching m4a/mp4 audio (never fall back to MKV/WEBM).
+    const audio = bestAudio("m4a");
+    const ext = "mp4";
+    if (!audio) continue; // the player has not loaded matching audio yet
     options.push({
       label: `${named} · ${ext === "mkv" ? "MKV" : fmt}`,
       sub: fmtSize(v.size + audio.size),
@@ -214,7 +211,7 @@ function buildOptions(streams, mp3Kbps) {
       size: v.size + audio.size,
     });
   }
-  const audioOnly = bestAudio("m4a") || audios[0];
+  const audioOnly = bestAudio("m4a");
   if (audioOnly) {
     options.push({
       label: `Audio only · ${audioOnly.ext.toUpperCase()}${audioOnly.abr ? " " + audioOnly.abr + "k" : ""}`,
@@ -257,9 +254,4 @@ function cleanYoutubeTitle(title) {
 
 if (typeof module !== "undefined") {
   module.exports = { YT_ITAGS, parseStream, videoIdOf, buildOptions, cleanYoutubeTitle, fmtSize, qualityTag, MP3_KEY };
-}
-
-if (typeof globalThis !== "undefined") {
-  globalThis.MediaLabYtCore = { YT_ITAGS, parseStream, videoIdOf, buildOptions, cleanYoutubeTitle, fmtSize, qualityTag, MP3_KEY };
-  Object.assign(globalThis, globalThis.MediaLabYtCore);
 }

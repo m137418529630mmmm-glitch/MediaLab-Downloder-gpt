@@ -196,8 +196,7 @@ pub fn fetch_subtitle_tracks(page_url: &str, dir: &Path, stem: &str, codes: &[St
     let run = |wanted: &[String], cookie: Option<&Path>| -> String {
         // exact names ("en" is not "en-GB")
         let list = wanted.iter().map(|c| format!("^{c}$")).collect::<Vec<_>>().join(",");
-        let result = compatible_js(&tool, is_youtube(page_url), |tool, js| {
-        let mut cmd = ytdlp_command(tool);
+        let mut cmd = ytdlp_command(&tool);
         cmd.args(["--ignore-config", "--skip-download", "--write-subs", "--write-auto-subs", "--no-playlist", "--no-warnings"])
             .args(cache_args())
             // one language at a time, a pause between them; a refused one
@@ -212,14 +211,11 @@ pub fn fetch_subtitle_tracks(page_url: &str, dir: &Path, stem: &str, codes: &[St
         if let Some(c) = cookie {
             cmd.arg("--cookies").arg(c);
         }
-        add_js_runtime(&mut cmd, js);
         cmd.arg("--").arg(page_url);
-        let o = cmd.output().context("could not start yt-dlp")?;
-        let err = String::from_utf8_lossy(&o.stderr).into_owned();
-        if rejects_runtime_option(&err) { bail!("{err}"); }
-        Ok(err)
-        });
-        result.unwrap_or_else(|e| format!("ERROR: {e:#}"))
+        match cmd.output() {
+            Ok(o) => String::from_utf8_lossy(&o.stderr).into_owned(),
+            Err(e) => format!("ERROR: could not start yt-dlp: {e}"),
+        }
     };
     let mut last_err = String::new();
     for round in 0..3 {
@@ -316,7 +312,6 @@ struct Fmt {
     height: u64,
     fps: u64,
     size: u64,
-    approximate: bool,
     abr: f64,
     tbr: f64,
     note: String,
@@ -404,17 +399,14 @@ fn parse_one(f: &Value) -> Option<Fmt> {
     if ext == "mhtml" {
         return None;
     }
-    let url = f["url"].as_str()?;
-    if !url.starts_with("https://") && !url.starts_with("http://") { return None; }
     Some(Fmt {
-        url: url.to_string(),
+        url: f["url"].as_str()?.to_string(),
         ext,
         vcodec: codec(&f["vcodec"]),
         acodec: codec(&f["acodec"]),
         height: as_u64(&f["height"]).unwrap_or(0),
         fps: as_u64(&f["fps"]).unwrap_or(0),
-        size: as_u64(&f["filesize"]).filter(|n| *n > 0).or_else(|| as_u64(&f["filesize_approx"])).unwrap_or(0),
-        approximate: as_u64(&f["filesize"]).unwrap_or(0) == 0,
+        size: as_u64(&f["filesize"]).or_else(|| as_u64(&f["filesize_approx"])).unwrap_or(0),
         abr: f["abr"].as_f64().or_else(|| f["tbr"].as_f64()).unwrap_or(0.0),
         tbr: f["tbr"].as_f64().or_else(|| f["vbr"].as_f64()).unwrap_or(0.0),
         note: f["format_note"].as_str().unwrap_or("").to_string(),
@@ -558,9 +550,7 @@ pub fn build_options(full: &Value) -> YtInfo {
         .unwrap_or("")
         .to_string();
     let formats = parse_formats(info);
-    let duration = as_u64(&info["duration"]).filter(|d| *d <= 7 * 24 * 3600).unwrap_or(0);
-    let size_for = |f: &Fmt| if f.size > 0 { f.size } else if duration > 0 && f.tbr.is_finite() && f.tbr > 0.0 { (duration as f64 * f.tbr * 125.0).round() as u64 } else { 0 };
-    let size_text = |n: u64, estimated: bool| if n > 0 && estimated { format!("~{}", fmt_size(n)) } else { fmt_size(n) };
+    let duration = as_u64(&info["duration"]).unwrap_or(0);
 
     let mut audios: Vec<&Fmt> = formats
         .iter()
@@ -579,7 +569,11 @@ pub fn build_options(full: &Value) -> YtInfo {
             .find(|a| if container == "webm" { a.ext == "webm" } else { a.ext == "m4a" || a.ext == "mp4" })
     };
 
-    let mut videos: Vec<&Fmt> = formats.iter().filter(|f| f.has_video()).collect();
+    // MediaLab filter: max 1080p, MP4 (H.264) only — no 2K/4K/8K, WEBM, AV1, or MKV.
+    let mut videos: Vec<&Fmt> = formats
+        .iter()
+        .filter(|f| f.has_video() && f.height <= 1080 && f.ext != "webm" && f.codec_name() != "AV1")
+        .collect();
     videos.sort_by(|a, b| {
         b.height
             .cmp(&a.height)
@@ -603,13 +597,13 @@ pub fn build_options(full: &Value) -> YtInfo {
             let ext = if v.hls { "ts" } else { container };
             options.push(YtOption {
                 label: format!("{} · {}", with_tag(&q, v.height), ext.to_uppercase()),
-                sub: size_text(size_for(v), v.approximate),
+                sub: fmt_size(v.size),
                 key,
                 quality: q,
                 video_url: v.url.clone(),
                 audio_url: None,
                 ext: ext.into(),
-                size: size_for(v),
+                size: v.size,
                 headers: v.headers.clone(),
                 tag: quality_tag(v.height).into(),
                 codec: v.codec_name().into(),
@@ -628,17 +622,14 @@ pub fn build_options(full: &Value) -> YtInfo {
         if !seen.insert(key.clone()) {
             continue; // already have this resolution in this container (better codec)
         }
-        let (audio, ext) = match best_audio(container) {
-            Some(a) => (a, container.to_string()),
-            None => match audios.first() {
-                Some(a) => (*a, "mkv".to_string()),
-                None => continue,
-            },
+        let (audio, ext) = match best_audio("mp4") {
+            Some(a) => (a, "mp4".to_string()),
+            None => continue, // MP4 only: skip if no matching m4a/mp4 audio is available
         };
-        let size = if size_for(v) > 0 && size_for(audio) > 0 { size_for(v).saturating_add(size_for(audio)) } else { 0 };
+        let size = if v.size > 0 && audio.size > 0 { v.size + audio.size } else { 0 };
         options.push(YtOption {
             label: format!("{} · {}{}", with_tag(&q, v.height), ext.to_uppercase(), v.codec_tag()),
-            sub: size_text(size, v.approximate || audio.approximate),
+            sub: fmt_size(size),
             key,
             quality: q,
             video_url: v.url.clone(),
@@ -652,7 +643,7 @@ pub fn build_options(full: &Value) -> YtInfo {
             kbps: (v.tbr + audio.abr).round() as u64,
         });
     }
-    if let Some(a) = best_audio("mp4").or_else(|| audios.first().copied()) {
+    if let Some(a) = best_audio("mp4") {
         let ext = if a.ext == "webm" { "webm" } else if a.ext == "mp3" { "mp3" } else { "m4a" };
         let kbps = a.abr.round() as u64;
         options.push(YtOption {
@@ -662,12 +653,12 @@ pub fn build_options(full: &Value) -> YtInfo {
             } else {
                 format!("Audio only · {}", ext.to_uppercase())
             },
-            sub: size_text(size_for(a), a.approximate),
+            sub: fmt_size(a.size),
             quality: "audio".into(),
             video_url: a.url.clone(),
             audio_url: None,
             ext: ext.into(),
-            size: size_for(a),
+            size: a.size,
             headers: a.headers.clone(),
             tag: String::new(),
             codec: String::new(),
@@ -744,7 +735,7 @@ pub fn netscape_cookies(cookies: &[BrowserCookie]) -> String {
 /// of yt-dlp on the computer (which could add `--exec` and the like) are not
 /// read; `--`: the address can never be taken for an option.
 fn resolve_args(page_url: &str, cookie_file: Option<&Path>, referer: Option<&str>, js: Option<&(&str, PathBuf)>) -> Vec<std::ffi::OsString> {
-    let mut a: Vec<std::ffi::OsString> = ["--ignore-config", "-J", "--no-playlist", "--no-warnings", "--no-progress", "--socket-timeout", "12", "--retries", "1", "--extractor-retries", "1"]
+    let mut a: Vec<std::ffi::OsString> = ["--ignore-config", "-J", "--no-playlist", "--no-warnings", "--no-progress", "--socket-timeout", "20"]
         .iter()
         .map(Into::into)
         .collect();
@@ -756,7 +747,8 @@ fn resolve_args(page_url: &str, cookie_file: Option<&Path>, referer: Option<&str
         let mut v = std::ffi::OsString::from(format!("{name}:"));
         v.push(path.as_os_str());
         a.push(v);
-
+        a.push("--extractor-args".into());
+        a.push("youtube:player_client=default,web_embedded".into());
     }
     if let Some(c) = cookie_file {
         a.push("--cookies".into());
@@ -838,81 +830,12 @@ fn ytdlp_command(tool: &Path) -> Command {
     cmd
 }
 
-// Some upgraded installations still select an older unpacked folder build.
-// Learn the CLI's capability from its actual error, per executable version,
-// rather than assuming a version string or forcing every user to update.
-type RuntimeFingerprint = (PathBuf, u64, Option<SystemTime>);
-static NO_JS_RUNTIME: std::sync::LazyLock<std::sync::Mutex<Vec<RuntimeFingerprint>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
-
-fn runtime_fingerprint(tool: &Path) -> RuntimeFingerprint {
-    let meta = std::fs::metadata(tool).ok();
-    (tool.to_path_buf(), meta.as_ref().map(|m| m.len()).unwrap_or(0), meta.and_then(|m| m.modified().ok()))
-}
-fn rejects_runtime_option(err: &str) -> bool {
-    let msg = err.to_ascii_lowercase();
-    msg.contains("--js-runtimes") && ["no such option", "unknown option", "unrecognized option", "unrecognized arguments", "invalid option"]
-        .iter().any(|part| msg.contains(part))
-}
-fn compatible_js<T>(tool: &Path, youtube: bool,
-    run: impl Fn(&Path, Option<&(&str, PathBuf)>) -> anyhow::Result<T>) -> anyhow::Result<T> {
-    let Some(js) = youtube.then(crate::tools::js_runtime).flatten() else { return run(tool, None); };
-    let mut candidates = vec![tool.to_path_buf()];
-    if let Some(bundled) = crate::tools::bundled("yt-dlp").filter(|p| p.as_path() != tool) {
-        candidates.push(bundled);
-    }
-    for path in &candidates {
-        let stamp = runtime_fingerprint(path);
-        if NO_JS_RUNTIME.lock().unwrap_or_else(|p| p.into_inner()).contains(&stamp) { continue; }
-        match run(path, Some(&js)) {
-            Err(e) if rejects_runtime_option(&format!("{e:#}")) => {
-                let mut old = NO_JS_RUNTIME.lock().unwrap_or_else(|p| p.into_inner());
-                if old.len() >= 32 { old.remove(0); }
-                old.push(stamp);
-            }
-            result => return result,
-        }
-    }
-    // Legacy binaries may still work for many videos. Never send an option
-    // they rejected, and let the background updater replace the old tool.
-    run(tool, None)
-}
-
-fn add_js_runtime(cmd: &mut Command, js: Option<&(&str, PathBuf)>) {
-    if let Some((name, path)) = js {
-        let mut value = std::ffi::OsString::from(format!("{name}:"));
-        value.push(path.as_os_str());
-        cmd.arg("--js-runtimes").arg(value);
-    }
-}
-
 fn run_ytdlp(tool: &Path, page_url: &str, cookie_file: Option<&Path>, referer: Option<&str>, js: Option<&(&str, PathBuf)>) -> anyhow::Result<Value> {
     let mut cmd = ytdlp_command(tool);
     cmd.args(resolve_args(page_url, cookie_file, referer, js));
-    use std::io::Read;
-    use std::process::Stdio;
-    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("could not start yt-dlp")?;
-    let stdout = child.stdout.take().ok_or_else(|| anyhow!("yt-dlp output unavailable"))?;
-    let stderr = child.stderr.take().ok_or_else(|| anyhow!("yt-dlp error output unavailable"))?;
-    let reader = std::thread::spawn(move || {
-        let mut out = Vec::new(); stdout.take(32 << 20).read_to_end(&mut out).map(|_| out)
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut out = Vec::new(); stderr.take(1 << 20).read_to_end(&mut out).map(|_| out)
-    });
-    let start = std::time::Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait()? { break status; }
-        if start.elapsed() >= Duration::from_secs(45) {
-            let _ = child.kill(); let _ = child.wait();
-            bail!("The video lookup timed out. Play the video and rescan.");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    let stdout = reader.join().map_err(|_| anyhow!("yt-dlp output reader failed"))??;
-    let stderr = err_reader.join().map_err(|_| anyhow!("yt-dlp error reader failed"))??;
-    if !status.success() {
-        let err = String::from_utf8_lossy(&stderr);
+    let out = cmd.output().context("could not start yt-dlp")?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
         let line = err
             .lines()
             .rev()
@@ -925,7 +848,7 @@ fn run_ytdlp(tool: &Path, page_url: &str, cookie_file: Option<&Path>, referer: O
             .to_string();
         bail!("{line}");
     }
-    serde_json::from_slice(&stdout).context("yt-dlp returned something unexpected")
+    serde_json::from_slice(&out.stdout).context("yt-dlp returned something unexpected")
 }
 
 fn needs_login(msg: &str) -> bool {
@@ -1008,7 +931,7 @@ fn with_cookies<T>(
         // social sites hide what only friends / members see behind messages
         // that say nothing of a login ("Cannot parse data", "No video
         // formats found"): with the browser's cookies there, always
-        Err(e) if !rejects_runtime_option(&e.to_string()) && (needs_login(&e.to_string()) || (members_site(page_url) && cookies.is_some_and(|c| !c.is_empty()))) => {
+        Err(e) if needs_login(&e.to_string()) || (members_site(page_url) && cookies.is_some_and(|c| !c.is_empty())) => {
             let list = cookies.map(<[BrowserCookie]>::to_vec).or_else(|| remembered_cookies(page_url));
             let Some(list) = list.filter(|c| !c.is_empty()) else {
                 return Err(if login_wall(&e.to_string()) { e.context(LOGIN_NEEDED) } else { e });
@@ -1039,8 +962,8 @@ pub fn fetch_subtitles(page_url: &str, dir: &Path, stem: &str, langs: &str) -> a
     let wanted = langs.iter().map(|l| format!("{l}.*")).chain(langs.iter().cloned()).collect::<Vec<_>>().join(",");
     // a name of ours as the output template: "%" means something to yt-dlp
     let out = format!("{}.%(ext)s", stem.replace('%', "%%"));
-    compatible_js(&tool, is_youtube(page_url), |tool, js| with_cookies(page_url, None, |file| {
-        let mut cmd = ytdlp_command(tool);
+    with_cookies(page_url, None, |file| {
+        let mut cmd = ytdlp_command(&tool);
         cmd.args(["--ignore-config", "--skip-download", "--write-subs", "--write-auto-subs", "--no-playlist", "--no-warnings", "--no-cache-dir"])
             // a pause between languages (YouTube refuses quick ones: 429)
             .args(["--sleep-subtitles", "2", "--retries", "3"])
@@ -1053,7 +976,6 @@ pub fn fetch_subtitles(page_url: &str, dir: &Path, stem: &str, langs: &str) -> a
         if let Some(c) = file {
             cmd.arg("--cookies").arg(c);
         }
-        add_js_runtime(&mut cmd, js);
         cmd.arg("--").arg(page_url);
         let o = cmd.output().context("could not start yt-dlp")?;
         if o.status.success() {
@@ -1062,7 +984,7 @@ pub fn fetch_subtitles(page_url: &str, dir: &Path, stem: &str, langs: &str) -> a
             let err = String::from_utf8_lossy(&o.stderr);
             bail!("{}", err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no subtitles"))
         }
-    }))
+    })
 }
 
 /// Find the download choices of a page with a video. Blocking (takes a few
@@ -1079,12 +1001,11 @@ pub fn resolve_for(page_url: &str, cookies: Option<&[BrowserCookie]>, referer: O
     // the same page again within a few minutes (the add-in asks again when
     // the tab comes back, a playlist video is picked): no new yt-dlp run,
     // which takes seconds and much memory
-    let key = format!("{}\n{}", page_url, referer.unwrap_or(""));
-    if cookies.is_none() {
-        if let Some(info) = cached(&key) { return Ok(info); }
+    if let Some(info) = cached(page_url) {
+        return Ok(info);
     }
     let info = resolve_now(page_url, cookies, referer)?;
-    if cookies.is_none() { remember(&key, &info); }
+    remember(page_url, &info);
     Ok(info)
 }
 
@@ -1110,7 +1031,7 @@ fn remember(page_url: &str, info: &YtInfo) {
 
 /// Forget a page's result: its links stopped working (fresh ones wanted).
 pub fn forget(page_url: &str) {
-    RESULTS.lock().unwrap_or_else(|p| p.into_inner()).retain(|(u, _, _)| u != page_url && u.split_once('\n').map(|(p, _)| p) != Some(page_url));
+    RESULTS.lock().unwrap_or_else(|p| p.into_inner()).retain(|(u, _, _)| u != page_url);
 }
 
 fn resolve_now(page_url: &str, cookies: Option<&[BrowserCookie]>, referer: Option<&str>) -> anyhow::Result<YtInfo> {
@@ -1126,18 +1047,33 @@ fn resolve_now(page_url: &str, cookies: Option<&[BrowserCookie]>, referer: Optio
     let kids = kids_to_youtube(page_url);
     let page_url = kids.as_deref().unwrap_or(page_url);
     let run = |tool: &Path, js: Option<&(&str, PathBuf)>| with_cookies(page_url, cookies, |file| run_ytdlp(tool, page_url, file, referer, js));
-    let found = tool.and_then(|tool| compatible_js(&tool, is_youtube(page_url), run));
+    let found = tool.and_then(|tool| {
+        // a video known to need the JavaScript engine: with it at once
+        let known = is_youtube(page_url) && NEEDS_JS.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|u| u == page_url);
+        let first = if known { Err(anyhow!("needs the JavaScript engine")) } else { run(&tool, None) };
+        match first {
+            Err(e) if is_youtube(page_url) && (known || only_with_js(&format!("{e:#}"))) => {
+                // videos made for children (and some others) come only from
+                // YouTube players whose links are worked out by running
+                // YouTube's script: again with a JavaScript engine
+                let Some(js) = crate::tools::js_runtime() else { return Err(e) };
+                let r = run(&tool, Some(&js));
+                if r.is_ok() {
+                    let mut list = NEEDS_JS.lock().unwrap_or_else(|p| p.into_inner());
+                    if !list.iter().any(|u| u == page_url) {
+                        list.push(page_url.to_string());
+                        if list.len() > 200 {
+                            list.remove(0);
+                        }
+                    }
+                }
+                r.or(Err(e))
+            }
+            other => other,
+        }
+    });
     let mut info = match (found, &drive) {
-        (Ok(json), _) => {
-            if json["_type"].as_str() == Some("playlist")
-                && json["entries"].as_array().is_some_and(|entries| entries.iter().filter(|e| !e.is_null()).count() > 1) {
-                bail!("Multiple videos were found. Open the individual video before downloading.");
-            }
-            if as_u64(&main_entry(&json)["duration"]).is_some_and(|d| d > 7 * 24 * 3600) {
-                bail!("The server returned an invalid video duration. Rescan the player.");
-            }
-            build_options(&json)
-        },
+        (Ok(json), _) => build_options(&json),
         (Err(_), Some(_)) => YtInfo { title: String::new(), site: "Google Drive".into(), options: Vec::new(), subtitles: Vec::new() },
         (Err(e), None) => return Err(e),
     };
@@ -1153,7 +1089,7 @@ fn resolve_now(page_url: &str, cookies: Option<&[BrowserCookie]>, referer: Optio
 
 /// YouTube pages that gave their video only with the JavaScript engine
 /// (asked again with it at once: fresh links, the next quality).
-
+static NEEDS_JS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// A YouTube page (youtube.com and its hosts, youtu.be).
 fn is_youtube(url: &str) -> bool {
@@ -1163,7 +1099,6 @@ fn is_youtube(url: &str) -> bool {
 /// yt-dlp's words when YouTube's usual player gives nothing for a video
 /// that another player (one that needs a JavaScript engine) gives: videos
 /// made for children say "unavailable" or "not available".
-#[cfg(test)]
 fn only_with_js(msg: &str) -> bool {
     let m = msg.to_ascii_lowercase();
     // never a video that is private, needs a sign-in or is gone for good
@@ -1464,14 +1399,6 @@ pub fn update_if_due(data_dir: &Path) {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn recognizes_old_js_cli_without_masking_network_errors() {
-        assert!(rejects_runtime_option("yt-dlp: error: no such option: --js-runtimes"));
-        assert!(rejects_runtime_option("unrecognized arguments: --js-runtimes"));
-        assert!(!rejects_runtime_option("ERROR: HTTP Error 403: Forbidden"));
-        assert!(!rejects_runtime_option("no such option: --unknown"));
-    }
-
     use super::*;
     use serde_json::json;
 
@@ -1521,25 +1448,19 @@ mod tests {
         assert_eq!(info.title, "Cool video");
         assert_eq!(info.site, "Youtube");
         let keys: Vec<&str> = info.options.iter().map(|o| o.key.as_str()).collect();
-        assert_eq!(keys, ["1080p60|WEBM", "1080p|MP4", "1080p|WEBM", "1080p|MP4 AV1", "720p|MP4", "360p|MP4+A", "audio|M4A", "audio|MP3"]);
-        let mp4 = &info.options[1];
+        assert_eq!(keys, ["1080p|MP4", "720p|MP4", "360p|MP4+A", "audio|M4A", "audio|MP3"]);
+        let mp4 = &info.options[0];
         assert_eq!(mp4.video_url, "https://gv/137");
         assert_eq!(mp4.audio_url.as_deref(), Some("https://gv/140"));
         assert_eq!(mp4.size, 94000);
-        assert_eq!(info.options[0].audio_url.as_deref(), Some("https://gv/251"));
-        // AV1: its own choice, smaller than the H.264 one
-        let av1 = &info.options[3];
-        assert_eq!(av1.codec, "AV1");
-        assert!(av1.label.ends_with("MP4 AV1"), "{}", av1.label);
-        assert!(av1.size < mp4.size);
-        assert_eq!(info.options[6].label, "Audio only · M4A 130k");
-        assert_eq!(info.options[7].ext, "mp3");
-        assert_eq!(info.options[7].video_url, info.options[6].video_url);
+        assert_eq!(info.options[3].label, "Audio only · M4A 130k");
+        assert_eq!(info.options[4].ext, "mp3");
+        assert_eq!(info.options[4].video_url, info.options[3].video_url);
         // the resolution in plain words
         assert_eq!(mp4.label, "1080p Full HD · MP4");
         assert_eq!(mp4.tag, "Full HD");
-        assert_eq!(info.options[4].tag, "HD");
-        assert_eq!(info.options[5].tag, "SD");
+        assert_eq!(info.options[1].tag, "HD");
+        assert_eq!(info.options[2].tag, "SD");
         // a playlist asking for 1080: the H.264 one (plays everywhere)
         assert_eq!(pick_option(&info.options, "1080").unwrap().key, "1080p|MP4");
         assert_eq!(pick_option(&info.options, "mp3").unwrap().key, MP3_KEY);

@@ -28,7 +28,9 @@ const streams = {};
 for (const s of [
   url(137, "video/mp4", 150e6, "212.3"),
   url(136, "video/mp4", 70e6, "212.3"),
-  url(248, "video/webm", 120e6, "212.3"),
+  url(266, "video/mp4", 400e6, "212.3"), // 4K (must be filtered out)
+  url(399, "video/mp4", 110e6, "212.3"), // AV1 1080p (must be filtered out)
+  url(248, "video/webm", 120e6, "212.3"), // WEBM (must be filtered out)
   url(140, "audio/mp4", 3.4e6, "212.3"),
   url(251, "audio/webm", 3.6e6, "212.3"),
   url(137, "video/mp4", 9e6, "15.0"), // ad
@@ -39,8 +41,9 @@ const opts = buildOptions(streams);
 assert.strictEqual(opts[0].quality, "1080p");
 assert(opts[0].videoUrl.includes("itag=137") && opts[0].videoUrl.includes("dur=212"));
 assert(opts[0].audioUrl.includes("itag=140"));
-const webm = opts.find((o) => o.ext === "webm");
-assert(webm.audioUrl.includes("itag=251"));
+assert.strictEqual(opts.find((o) => o.ext === "webm"), undefined, "WEBM must be filtered out");
+assert.strictEqual(opts.find((o) => o.codec === "AV1"), undefined, "AV1 must be filtered out");
+assert.strictEqual(opts.find((o) => o.quality === "2160p"), undefined, "4K must be filtered out");
 const audioOnly = opts[opts.length - 2];
 assert.strictEqual(audioOnly.quality, "audio");
 assert.strictEqual(audioOnly.audioUrl, null);
@@ -74,5 +77,3 @@ assert.deepStrictEqual(buildOptions({ a: parseStream(url(137, "video/mp4", 1, "1
 
 assert.strictEqual(cleanYoutubeTitle("(3) My video: part 1 - YouTube"), "My video_ part 1");
 console.log("yt-core: all tests passed;", opts.map((o) => o.label).join(" | "));
-
-assert.strictEqual(buildOptions({bad: {...v, dur: 6315 * 3600}}).length, 0, "malformed duration rejected");

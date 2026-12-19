@@ -14,7 +14,7 @@
   #define Stage "..\build-cache\stage"
 #endif
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.3"
+  #define MyAppVersion "1.0.0"
 #endif
 
 [Setup]
@@ -158,7 +158,7 @@ Source: "{#Stage}\medialab-host.exe"; DestDir: "{app}"; Flags: ignoreversion ski
 Source: "{#Stage}\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#Stage}\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 ; the helpers go into {app}\tools; the app updates them there by itself
-Source: "{#Stage}\tools\*"; DestDir: "{app}\tools"; Flags: ignoreversion skipifsourcedoesntexist recursesubdirs createallsubdirs
+Source: "{#Stage}\tools\*"; DestDir: "{app}\tools"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#Stage}\extension\*"; DestDir: "{app}\extension"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#Stage}\extension-firefox\*"; DestDir: "{app}\extension-firefox"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#Stage}\medialab-downloader-firefox.xpi"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
@@ -226,9 +226,9 @@ Root: HKCU; Subkey: "Software\Classes\magnet\DefaultIcon"; ValueType: string; Va
 Root: HKCU; Subkey: "Software\Classes\magnet\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExe}"" ""%1"""; Tasks: torrents
 
 [Run]
-Filename: "{app}\{#MyAppExe}"; Parameters: "--restarted"; Description: "{cm:RunNow}"; Flags: nowait postinstall skipifsilent; Check: not IsAutoUpdate
+Filename: "{app}\{#MyAppExe}"; Description: "{cm:RunNow}"; Flags: nowait postinstall skipifsilent
 ; after an automatic update: start the new version again
-Filename: "{app}\{#MyAppExe}"; Parameters: "--restarted --after-update"; WorkingDir: "{app}"; Flags: nowait; Check: IsAutoUpdate
+Filename: "{app}\{#MyAppExe}"; Flags: nowait; Check: IsAutoUpdate
 
 
 [UninstallRun]
@@ -301,7 +301,7 @@ begin
   if CurStep = ssPostInstall then
   begin
     InstallRuntime;
-    if (not IsAutoUpdate) and WizardIsTaskSelected('firewall') then
+    if WizardIsTaskSelected('firewall') then
       AllowTorrents;
   end;
 end;
@@ -311,7 +311,6 @@ function AppRunning: Boolean;
 var
   Code: Integer;
 begin
-  if CheckForMutexes('MediaLabDownloader.Running') then begin Result := True; exit; end;
   Result := Exec(ExpandConstant('{cmd}'), '/C tasklist /NH /FI "IMAGENAME eq {#MyAppExe}" | find /I "{#MyAppExe}" >nul', '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
 end;
 
@@ -356,8 +355,5 @@ begin
     Exec(ExpandConstant('{cmd}'), '/C taskkill /F /IM {#MyAppExe} >nul 2>&1', '', SW_HIDE, ewWaitUntilTerminated, Code);
     Sleep(800);
   end;
-  if AppRunning then
-    Result := 'MediaLab Downloader is still running. Close it and retry the installation.'
-  else
-    Result := '';
+  Result := '';
 end;

@@ -354,12 +354,12 @@ const QJS_SHA256: &str = "ff03398d74ea6e6bd3a8e58058f7003225abcac229d7d57775b7aa
 /// it with its place: Deno or Node.js the user has, else our QuickJS
 /// (fetched now when it isn't there yet; blocking, a few seconds).
 pub fn js_runtime() -> Option<(&'static str, PathBuf)> {
-    // Prefer the known packaged engine to an arbitrary version on PATH.
-    if let Some(q) = bundled("qjs") { return Some(("quickjs", q)); }
-    if let Some(found) = installed_js_runtime() { return Some(found); }
-    static JS_DOWNLOAD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = JS_DOWNLOAD.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(q) = bundled("qjs") { return Some(("quickjs", q)); }
+    if let Some(found) = installed_js_runtime() {
+        return Some(found);
+    }
+    if let Some(q) = bundled("qjs") {
+        return Some(("quickjs", q));
+    }
     if !cfg!(windows) {
         return None;
     }
