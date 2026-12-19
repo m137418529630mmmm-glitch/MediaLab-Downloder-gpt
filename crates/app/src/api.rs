@@ -9,7 +9,7 @@ use swiftget_engine::sync::LockOk;
 use serde::Deserialize;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tiny_http::{Header, Method, Request, Response, Server};
 
@@ -111,6 +111,8 @@ struct ResolveRequest {
     /// a stream found on a page: that page
     #[serde(default)]
     referer: Option<String>,
+    #[serde(default)]
+    refresh: bool,
 }
 
 /// "Download all links with MediaLab Downloader" from the browser's right click menu.
@@ -541,9 +543,54 @@ fn time_to_tell_old_addon() -> bool {
     LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
 }
 
-/// Video look-ups running now (each one is a yt-dlp process).
-static RESOLVING: AtomicUsize = AtomicUsize::new(0);
-const MAX_RESOLVING: usize = 3;
+/// A bounded shared resolver queue. Identical requests (including cookies and
+/// referer) share one extraction, and queued requests do not block the HTTP API.
+type ResolveJob = (String, ResolveRequest);
+static RESOLVE_PENDING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Vec<Request>>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+static RESOLVE_QUEUE: std::sync::LazyLock<std::sync::mpsc::SyncSender<ResolveJob>> =
+    std::sync::LazyLock::new(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<ResolveJob>(64);
+        let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+        for _ in 0..4 {
+            let rx = rx.clone();
+            std::thread::spawn(move || loop {
+                let job = { rx.lock_ok().recv() };
+                let Ok((key, r)) = job else { break };
+                let body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let cookies = (!r.cookie_list.is_empty()).then_some(r.cookie_list.as_slice());
+                    let referer = r.referer.as_deref().filter(|u| is_http(u));
+                    if r.refresh { swiftget_engine::ytdlp::forget(&r.url); }
+                    match swiftget_engine::ytdlp::resolve_for(&r.url, cookies, referer) {
+                        Ok(info) => serde_json::json!({
+                            "ok": true, "title": info.title, "site": info.site,
+                            "options": info.options, "subtitles": info.subtitles
+                        }),
+                        Err(e) => serde_json::json!({"ok":false,"error":crate::err_text(&format!("{e:#}"))}),
+                    }
+                })).unwrap_or_else(|_| serde_json::json!({"ok":false,"error":"Video lookup stopped. Rescan the player."})).to_string();
+                let requests = RESOLVE_PENDING.lock_ok().remove(&key).unwrap_or_default();
+                for req in requests { reply(req, 200, &body); }
+            });
+        }
+        tx
+    });
+
+fn enqueue_resolve(req: Request, key: String, r: ResolveRequest) {
+    let mut pending = RESOLVE_PENDING.lock_ok();
+    // Limit both queue length and fan-out to protect the desktop process.
+    if let Some(waiting) = pending.get_mut(&key) {
+        if waiting.len() < 32 { waiting.push(req); }
+        else { reply(req, 503, r#"{"ok":false,"error":"Video lookup already queued. Reopen the video menu."}"#); }
+        return;
+    }
+    pending.insert(key.clone(), vec![req]);
+    if RESOLVE_QUEUE.try_send((key.clone(), r)).is_err() {
+        let requests = pending.remove(&key).unwrap_or_default();
+        drop(pending);
+        for req in requests { reply(req, 503, r#"{"ok":false,"error":"Video lookup queue is full. Rescan the selected video."}"#); }
+    }
+}
 
 fn handle(mut req: Request, door: Door, config: &impl Fn() -> String, on_event: &impl Fn(ApiEvent)) {
     // never answer CORS preflights: web pages must not reach this API
@@ -754,28 +801,7 @@ fn handle(mut req: Request, door: Door, config: &impl Fn() -> String, on_event: 
             if !is_http(&r.url) {
                 return reply(req, 400, r#"{"error":"not a web address"}"#);
             }
-            if RESOLVING.fetch_add(1, Ordering::SeqCst) >= MAX_RESOLVING {
-                RESOLVING.fetch_sub(1, Ordering::SeqCst);
-                return reply(req, 429, r#"{"ok":false,"error":"busy, try again in a moment"}"#);
-            }
-            std::thread::spawn(move || {
-                struct Done;
-                impl Drop for Done {
-                    fn drop(&mut self) {
-                        RESOLVING.fetch_sub(1, Ordering::SeqCst);
-                    }
-                }
-                let _done = Done;
-                let cookies = (!r.cookie_list.is_empty()).then_some(r.cookie_list.as_slice());
-                let referer = r.referer.as_deref().filter(|u| is_http(u));
-                let body = match swiftget_engine::ytdlp::resolve_for(&r.url, cookies, referer) {
-                    Ok(info) => serde_json::json!({
-                        "ok": true, "title": info.title, "site": info.site, "options": info.options, "subtitles": info.subtitles
-                    }),
-                    Err(e) => serde_json::json!({ "ok": false, "error": crate::err_text(&format!("{e:#}")) }),
-                };
-                reply(req, 200, &body.to_string());
-            });
+            enqueue_resolve(req, body, r);
         }
         _ => reply(req, 404, r#"{"error":"not found"}"#),
     }

@@ -64,7 +64,7 @@ const win = {
 win.top = win; win.parent = win; win.window = win; win.document = doc;
 const sent = [];
 const chrome = {
-  runtime: { id: "x", lastError: null, sendMessage(m, cb) { sent.push(m); if (cb) setTimeout(() => cb(replyFor(m)), 0); return { catch() {} }; }, onMessage: { addListener(f) { chrome.onMsg = f; } }, getURL: (p) => p },
+  runtime: { id: "x", lastError: null, sendMessage(m, cb) { sent.push(m); if (cb) setTimeout(() => cb(replyFor(m)), m.type === "swiftget-resolve-video" && /AAAAAAAAAAA/.test(m.page || "") ? 1800 : 0); return { catch() {} }; }, onMessage: { addListener(f) { chrome.onMsg = f; } }, getURL: (p) => p },
   storage: { local: { get(d, cb) { cb && cb(d); } }, onChanged: { addListener() {} } },
 };
 function replyFor(m) { if (m.type === "swiftget-config") return null; if (m.type === "swiftget-media-request") return []; if (m.type === "swiftget-resolve-video") return { items: [{ label: "1080p · MP4", yt: { quality: "1080p", ext: "mp4" } }] }; return { ok: true }; }
@@ -90,24 +90,12 @@ advance(800);
 check(sent.some((m) => m.type === "swiftget-resolve-video" && /AAAAAAAAAAA/.test(m.page)), "qualities of card 1 looked up ahead, by its own link");
 now += 100; move(c2, 300, 140); const before = sent.length;
 check(shownHosts().length === 1, "still one button on card 2");
-advance(300); check(!sent.slice(before).some((m) => m.type === "swiftget-resolve-video" && /AAAAAAAAAAA/.test(m.page)), "card 1 is not asked again when the mouse went on"); advance(3000); move(body, 700, 600); advance(10);
+advance(300); check(!sent.slice(before).some((m) => m.type === "swiftget-resolve-video" && /AAAAAAAAAAA/.test(m.page)), "card 1 is not asked again when the mouse went on"); advance(600); advance(10); check(sent.slice(before).some((m) => m.type === "swiftget-resolve-video" && /BBBBBBBBBBB/.test(m.page)), "card 2 starts its own lookup while card 1 is still pending"); advance(3000); move(body, 700, 600); advance(10);
 check(shownHosts().length === 1, "button stays when the mouse leaves the cards");
 // press on the button area (own host in path)
 const hostEl = shownHosts()[0];
 const e2 = new Ev("mousemove", { clientX: 5, clientY: 5, target: hostEl }); e2._path = [hostEl, html]; (wl.mousemove || []).forEach((f) => f(e2));
 check(shownHosts().length === 1, "button stays when the mouse is on it");
-// X: pressing it hides at once; back (as new) when the mouse is on a video again
-const hostForX = shownHosts()[0];
-const closeEl = [...(hostForX.shadow.children || [])];
-// find handler registered for the close button via press("close"): it is the 'click' listener on getElementById("close")
-const closeBtn = hostForX.shadow.getElementById("close");
-(closeBtn.listeners.click || []).forEach((f) => f(new Ev("click", { target: closeBtn })));
-check(shownHosts().length === 0, "X hides the button at once");
-check(sent.some((m) => m.type === "swiftget-forget-video"), "X asks to forget what was found (looks it up again next time)");
-advance(500);
-check(shownHosts().length === 0, "stays hidden while the mouse is still on that card");
-move(body, 700, 600); advance(500); move(c2, 300, 140); advance(300);
-check(shownHosts().length === 1, "back when the mouse comes to a video again");
 // scrolled off screen
 c2.rect = { left: 260, top: -500, right: 470, bottom: -382, width: 210, height: 118 }; c1.rect = { left: 20, top: -500, right: 230, bottom: -382, width: 210, height: 118 };
 now += 1000; timers.forEach((f) => f());
@@ -138,6 +126,16 @@ check(shownHosts().length === 1, "the button stays on the card when its preview 
 chrome.onMsg && chrome.onMsg({ type: "swiftget-media", items: [{ label: "720p · MP4 · stream", url: "https://cdn.x/a/b.m3u8", t: now, family: "cdn.x/a" }, { label: "480p · MP4 · stream", url: "https://cdn.x/a/c.m3u8", t: now, family: "cdn.x/a" }] }, {}, () => {});
 advance(100);
 check(shownHosts().length === 1, "the list of the card is live (no error when streams arrive)");
+// X must stay hidden even when another card appears and when media is rescanned.
+const hostForX = shownHosts()[0];
+const closeBtn = hostForX.shadow.getElementById("close");
+(closeBtn.listeners.click || []).forEach((f) => f(new Ev("click", {target:closeBtn})));
+check(shownHosts().length === 0, "X hides the button at once");
+check(sent.some(m=>m.type === "swiftget-dismiss-panel"), "X dismisses the entire page");
+move(c1,60,140); advance(1000); move(c2,300,140); advance(1000);
+check(shownHosts().length === 0, "X stays hidden on other videos");
+chrome.onMsg({type:"swiftget-reset"},{},()=>{}); advance(1000); 
+check(shownHosts().length === 0, "media rescan does not reopen dismissed panel");
 // ---- the add-in goes away (switched off / updated): the copy in the page ends quietly
 advance(500); move(c1, 60, 140); advance(100);
 check(shownHosts().length >= 0, "(a button is there before the add-in goes)");

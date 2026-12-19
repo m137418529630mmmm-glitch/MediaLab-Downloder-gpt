@@ -34,3 +34,8 @@ Rust crates (tokio, reqwest, serde, chrono, tiny_http, arboard, rfd, tray-icon,
 regex, sha2, aes, cbc, url, directories, filetime, ring, native-tls,
 tokio-native-tls and their dependencies)
   MIT, Apache-2.0 and/or ISC licenses.
+
+QuickJS-NG - https://github.com/quickjs-ng/quickjs
+  MIT license (quickjs-LICENSE.txt in the tools folder). Bundled JavaScript runtime for yt-dlp.
+
+Raw media engine: user-supplied MediaLab-Media-Extension-Raw bundle; original embedded notices, entitlement and third-party service references are retained.

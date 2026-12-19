@@ -127,18 +127,8 @@ if (Test-Path "$ours\ffmpeg.exe") {
     Remove-Item "$cache\ffmpeg.exe", "$cache\ffmpeg-version.txt" -Force -ErrorAction SilentlyContinue
     Write-Host "The old big ffmpeg was removed. Put our small ffmpeg.exe in tools\ffmpeg\win64 (it comes with the source zip, or from a GitHub build)." -ForegroundColor Yellow
 }
-if (-not (Test-Path "$cache\yt-dlp.exe")) {
-    Step "Downloading yt-dlp (finds the links of videos)"
-    try {
-        $yt = Invoke-RestMethod "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest" -Headers @{ "User-Agent" = "MediaLabDownloader-build" }
-        $ytExe = $yt.assets | Where-Object { $_.name -eq "yt-dlp.exe" } | Select-Object -First 1
-        $ytSums = $yt.assets | Where-Object { $_.name -eq "SHA2-256SUMS" } | Select-Object -First 1
-        Invoke-WebRequest $ytExe.browser_download_url -OutFile "$cache\yt-dlp.exe"
-        Assert-Sha256 "$cache\yt-dlp.exe" $ytSums.browser_download_url "yt-dlp.exe"
-    } catch {
-        Write-Host "Could not download yt-dlp now. MediaLab Downloader gets it by itself later." -ForegroundColor Yellow
-    }
-}
+Step "Bundling media resolver and JavaScript runtime"
+& "$PSScriptRoot\tools\stage-media-tools.ps1" -Destination $tools -Cache $cache
 # Visual C++ runtime: the program already carries it (static CRT, see
 # .cargo\config.toml). Optional: put Microsoft's vc_redist.x64.exe into
 # build-cache yourself and the installer also installs it where it is missing.
@@ -146,7 +136,7 @@ $redist = Join-Path $cache "redist"
 New-Item -ItemType Directory -Force $redist | Out-Null
 if (Test-Path "$cache\vc_redist.x64.exe") { Copy-Item "$cache\vc_redist.x64.exe" $redist -Force }
 Copy-Item "THIRD-PARTY-NOTICES.txt" $stage -Force
-Copy-Item "LICENSE" (Join-Path $stage "LICENSE.txt") -Force
+if (Test-Path "LICENSE") { Copy-Item "LICENSE" (Join-Path $stage "LICENSE.txt") -Force } else { Set-Content (Join-Path $stage "LICENSE.txt") -Value "See THIRD-PARTY-NOTICES.txt and the source repository for license information." -Encoding UTF8 }
 # the Firefox add-on signed by Mozilla for this version (stays in Firefox for good)
 $extVersion = (Get-Content (Join-Path $PSScriptRoot "extension\manifest.firefox.json") -Raw | ConvertFrom-Json).version
 # Firefox keeps only add-ons signed by Mozilla (an unsigned one is gone

@@ -32,12 +32,13 @@ fn downloading(mgr: &Manager) -> bool {
 }
 
 fn apply_as(setup: PathBuf, sha256: String, visible: bool) {
-    match selfupdate::run_installer(&setup, &sha256, visible) {
-        Ok(()) => {
-            let _ = slint::quit_event_loop();
-        }
-        Err(e) => message(&tf("Could not start the update:\n\n{}", &[&format!("{e:#}")])),
-    }
+    std::thread::spawn(move || {
+        let result = selfupdate::run_installer(&setup, &sha256, visible);
+        let _ = slint::invoke_from_event_loop(move || match result {
+            Ok(()) => { let _ = slint::quit_event_loop(); }
+            Err(e) => message(&tf("Could not start the update:\n\n{}", &[&format!("{e:#}")])),
+        });
+    });
 }
 
 pub fn spawn(ui: &Ui) {
@@ -78,7 +79,6 @@ pub fn spawn(ui: &Ui) {
                         let _ = slint::invoke_from_event_loop(move || {
                             check_now_with(u, c);
                         });
-                        return;
                     }
                 }
             } else if !BUSY.swap(true, Ordering::SeqCst) {

@@ -74,3 +74,5 @@ assert.deepStrictEqual(buildOptions({ a: parseStream(url(137, "video/mp4", 1, "1
 
 assert.strictEqual(cleanYoutubeTitle("(3) My video: part 1 - YouTube"), "My video_ part 1");
 console.log("yt-core: all tests passed;", opts.map((o) => o.label).join(" | "));
+
+assert.strictEqual(buildOptions({bad: {...v, dur: 6315 * 3600}}).length, 0, "malformed duration rejected");

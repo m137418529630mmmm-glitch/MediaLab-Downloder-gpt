@@ -129,6 +129,7 @@
   let showInFullscreen = false;
   const panelAllowed = () =>
     switchedOn &&
+    !pageDismissed &&
     !noButtonHere &&
     panel.enabled !== false &&
     !(panel.skipSites || []).some((s) => hostMatches(location.hostname.toLowerCase(), s));
@@ -141,9 +142,14 @@
   let sitePlace = null;
   try {
     chrome.storage.local.get({ noButtonSites: [], buttonPlaces: {} }, (o) => {
-      noButtonHere = !!(o && (o.noButtonSites || []).includes(SITE));
+      noButtonHere = !!(o && (o.noButtonSites || []).some((v) => hostMatches(SITE, v)));
       sitePlace = (o && o.buttonPlaces && o.buttonPlaces[SITE]) || null;
       if (noButtonHere) removeAll();
+    });
+    chrome.storage.onChanged.addListener((ch) => {
+      if (!ch.noButtonSites) return;
+      noButtonHere = (ch.noButtonSites.newValue || []).some((v) => hostMatches(SITE, v));
+      if (noButtonHere) removeAll(); else place();
     });
   } catch (_) {
     /* storage not reachable: shown, at its usual place */
@@ -472,6 +478,7 @@
   let theBubble = null;
   let cur = null; // the target the mouse chose
   let recentCard = null; // { a, t }: the card the mouse was on a moment ago
+  let pageDismissed = false;
   let hiddenTarget = null; // closed with its X: comes back when the mouse comes to a target again
   let hiddenLeft = false;
   let mainAt = 0;
@@ -778,6 +785,7 @@
   function removeAll() {
     for (const b of bubbles.values()) {
       clearTimeout(b.prefetch);
+      clearTimeout(b.lookupTimer);
       b.host.remove();
     }
     bubbles.clear();
@@ -974,7 +982,7 @@
     .green .ico path { fill: #1f8a4c; }
     .compact .btn { border-radius: 7px; background: linear-gradient(#F0694A, #D6431F); border-color: #A8341A; }
     .compact .btn:hover, .compact .btn.open { background: linear-gradient(#F5775A, #DC4A27); }
-    .compact #label, .compact .caret, .compact #help { display: none; }
+    .compact #label, .compact .caret { display: none; }
     .compact .part { padding: 4px 7px; }
     .compact .ico { width: 18px; height: 18px; }
     .compact .ico circle { fill: #e4e6ea; }
@@ -982,12 +990,17 @@
     .compact #close { padding: 4px 8px; font-size: 13px; border-left-color: rgba(255,255,255,.3); }
     .icon .btn { border-radius: 50%; }
     .icon .part { padding: 5px; }
-    .icon #label, .icon .caret, .icon .side { display: none; }
+    .icon #label, .icon .caret { display: none; }
+    .icon .side { padding: 3px 6px; }
     .icon .ico { width: 16px; height: 16px; }`;
 
   function isMain(video) {
     // a player in a frame the page covers (below): it is the page's video
-    return TOP && (video === audioSlot || video.tagName === "IFRAME" || video === biggestVideo());
+    if (!video) return false;
+    if (video === audioSlot || video.tagName === "IFRAME") return TOP;
+    if (video !== biggestVideo()) return false;
+    const r = video.getBoundingClientRect();
+    return !TOP || r.width >= innerWidth * 0.4 || r.height >= innerHeight * 0.45 || isVideoPage(location.href);
   }
 
   function directSrc(video) {
@@ -1056,7 +1069,7 @@
             el("span", { id: "label", text: "Download this video" }),
             el("span", { class: "caret", text: "▼" })
           ),
-          el("span", { class: "side", id: "help", title: "Help", text: "?", tabindex: "0", role: "button", "aria-label": "Help" }),
+          el("span", { class: "side", id: "help", title: "Reload video qualities", text: "↻", tabindex: "0", role: "button", "aria-label": "Reload video qualities" }),
           el("span", { class: "side", id: "close", title: "Hide", text: "✕", tabindex: "0", role: "button", "aria-label": "Hide" })
         ),
         list
@@ -1123,9 +1136,11 @@
       });
     };
     press("help", () => {
-      b.help = !b.help;
-      b.open = true;
-      renderOne(b);
+      b.own = null;
+      b.ownFor = "";
+      b.loading = false;
+      b.requestId = (b.requestId || 0) + 1;
+      lookUp(b, "", false, true);
     });
     press("close", () => hideNow(b));
     // the keyboard: Enter / Space opens it like a click
@@ -1324,7 +1339,14 @@
   }
   function scanPageCards() {
     try {
-      for (const v of allVideos()) noteVideo(v, true);
+      for (const v of allVideos()) {
+        noteVideo(v, true);
+        const src = v.currentSrc || v.src || "";
+        if (/^https?:\/\//i.test(src)) {
+          const stream = /\.(m3u8|mpd)([?#]|$)/i.test(src);
+          if (stream || (v.readyState >= 1 && Number.isFinite(v.duration) && v.duration > 0 && v.duration <= 7 * 86400)) safeSend({ type: stream ? "swiftget-stream-seen" : "swiftget-direct-media", url: src, meta: metaOf(v) });
+        }
+      }
       if (!document.querySelectorAll) return;
       const seenBoxes = new Set();
       const cardEls = document.querySelectorAll(
@@ -1377,7 +1399,7 @@
     const frames = [];
     let n = 0;
     const timer = setInterval(() => {
-      if (dead || !alive() || !stillWanted() || ++n > 8) return clearInterval(timer);
+      if (dead || !alive() || !stillWanted() || frames.length >= 3 || ++n > 8) return clearInterval(timer);
       const f = grabFrame(getVideo());
       if (!f || frames.length >= 3 || frames.includes(f)) return;
       // (also when a card's image is not a picture the page lets us read: its first frame is the picture)
@@ -1419,7 +1441,7 @@
       const mInfo = metaOf(box || v);
       safeSend({ type: "swiftget-hover-meta", id, t: Date.now(), refresh: !!knownId, hover: own, ...mInfo }, () => void chrome.runtime.lastError);
       const dsrc = directSrc(v);
-      if (dsrc) {
+      if (dsrc && v.readyState >= 1 && (!Number.isFinite(v.duration) || (v.duration > 0 && v.duration <= 7 * 86400))) {
         safeSend({ type: "swiftget-direct-media", url: dsrc, meta: { ...mInfo, hover: own } }, () => void chrome.runtime.lastError);
       }
     } catch (_) {
@@ -1477,6 +1499,9 @@
       return;
     }
     clearTimeout(b.prefetch);
+    clearTimeout(b.lookupTimer);
+    b.requestId = (b.requestId || 0) + 1;
+    b.metaId = "";
     if (b.partWatch) stopPart(b);
     b.video = t;
     b.own = null;
@@ -1510,25 +1535,10 @@
   // its X: it goes away now and comes back, as new (everything is looked up again), the next
   // time the mouse is on a video
   function hideNow(b) {
-    const t = b.video;
-    clearTimeout(b.prefetch);
-    const link = ownLink(t) || (TOP && isMain(t) && !isAudioTarget(t) ? cleanLink(location.href) : "");
-    hiddenTarget = t;
-    hiddenLeft = false;
-    cur = null;
-    b.own = null;
-    b.ownFor = "";
-    b.loading = false;
-    b.open = false;
-    b.help = false;
-    b.asked = "";
-    b.lastOkAt = 0;
-    b.host.style.display = "none";
-    try {
-      safeSend({ type: "swiftget-forget-video", link, page: TOP ? location.href : "" }, () => void chrome.runtime.lastError);
-    } catch (_) {
-      /* add-in reloading */
-    }
+    pageDismissed = true;
+    b.requestId = (b.requestId || 0) + 1;
+    removeAll();
+    safeSend({ type: "swiftget-dismiss-panel" }, () => void chrome.runtime.lastError);
   }
 
   // everything starts again (the add-in was switched off and on): like a fresh page
@@ -1568,6 +1578,7 @@
   // what was found belongs to another video of this player now
   function forget(b) {
     if (!b.own && !b.loading) return;
+    b.requestId = (b.requestId || 0) + 1;
     b.own = null;
     b.ownFor = "";
     b.loading = false;
@@ -1603,7 +1614,7 @@
     const prefMetaId = (pref && pref.metaId) || "";
     const groups = new Map();
     for (const i of real) {
-      const key = i.yt ? "yt" : i.resolve ? "resolve" : "s:" + (i.family || i.url || "");
+      const key = i.yt ? "yt:" + (i.yt.source || "") : "s:" + (i.family || i.url || i.resolve || "");
       const g = groups.get(key) || { opts: [], t: 0, audio: true, yt: !!i.yt, matchScore: 0, seen: false };
       g.opts.push(i);
       g.t = Math.max(g.t, i.t || 0);
@@ -1616,8 +1627,7 @@
       groups.set(key, g);
     }
     const all = [...groups.entries()];
-    const haveReal = all.some(([k]) => k !== "resolve");
-    let pool = all.filter(([k]) => !(haveReal && k === "resolve"));
+    let pool = all;
     const videoPool = pool.filter(([, g]) => !g.audio);
     if (videoPool.length) pool = videoPool;
     // Prioritize: YouTube resolved > direct src/ID/metaId match to active player > seen (main/hovered) > newest
@@ -1666,29 +1676,37 @@
         const hit = items.filter((i) => !i.disabled && i.url && (i.url === dsrc || i.url.split("?")[0] === dsrc.split("?")[0]));
         if (hit.length) return shape(hit, pref);
         const ext = (/\.([a-z0-9]{2,4})(\?|#|$)/i.exec(dsrc) || [])[1] || "mp4";
-        return [{ label: `Video · ${ext.toUpperCase()}`, sub: dsrc, url: dsrc, ext }];
+        return ext.toLowerCase() === "mp4" ? [{ label: "Video · MP4", sub: dsrc, url: dsrc, ext: "mp4" }] : [];
       }
-      const fresh = items.filter((i) => !i.disabled && (i.t || 0) >= b.since - 1500);
+      const fresh = items.filter((i) => !i.disabled && ((pref.metaId && i.metaId === pref.metaId) || pref.tokens.some((tok) => String(i.url || i.resolve || "").toLowerCase().includes(tok))));
       return fresh.length ? shape(fresh, pref) : [];
     }
     // the page's own video only: a player that shows another video (a
     // preview on a home page) is looked up for that video
     if (!isMain(b.video)) return [];
+    if (!TOP) return [];
     const mine = ownLink(b.video);
     if (!mine || isVideoPage(location.href) || mine === cleanLink(location.href)) {
-      const shaped = shape(items, pref);
+      const own = items.filter((i) => i.disabled || (i.frameId || 0) === 0);
+      const candidates = own.filter((i) => !i.disabled && !i.audio && !i.yt);
+      const unique = new Set(candidates.map((i) => i.family || i.url || i.resolve));
+      const matched = own.filter((i) => i.disabled || (i.yt && i.yt.source && (cleanLink(i.yt.source) === cleanLink(location.href) || (ytIdOf(i.yt.source) && ytIdOf(i.yt.source) === ytIdOf(location.href)))) || (dsrc && i.url === dsrc) || (pref.metaId && i.metaId === pref.metaId) || pref.tokens.some((tok) => String(i.url || i.resolve || "").includes(tok)));
+      const shaped = shape(matched.some((i) => !i.disabled) ? matched : unique.size <= 1 && !dsrc ? own : [], pref);
       // If main player has a direct https MP4/WebM src and none of the captured items match it,
       // prefer the main player's own direct src instead of a related-video preview!
       if (dsrc && !shaped.some((i) => i.yt) && !shaped.some((i) => i.url && i.url.split("?")[0] === dsrc.split("?")[0])) {
         const ext = (/\.([a-z0-9]{2,4})(\?|#|$)/i.exec(dsrc) || [])[1] || "mp4";
-        return [{ label: `Video · ${ext.toUpperCase()}`, sub: dsrc, url: dsrc, ext }];
+        return ext.toLowerCase() === "mp4" ? [{ label: "Video · MP4", sub: dsrc, url: dsrc, ext: "mp4" }] : [];
       }
       return shaped;
     }
     return [];
   }
 
-  function lookUp(b, stream, quiet) {
+  function lookUp(b, stream, quiet, refresh = false) {
+    if (pageDismissed) return;
+    const target = b.video;
+    const requestId = b.requestId = (b.requestId || 0) + 1;
     // another video on the page (or nothing found for it yet): look it up now
     // (quiet: ahead of time, while the mouse rests on it: nothing opens, no error shows)
     b.loading = true;
@@ -1696,6 +1714,13 @@
     const hover = !isMain(b.video) && !isAudioTarget(b.video);
     const asked = videoKey(b.video);
     b.asked = asked;
+    clearTimeout(b.lookupTimer);
+    b.lookupTimer = setTimeout(() => {
+      if (pageDismissed || theBubble !== b || b.requestId !== requestId) return;
+      b.requestId++;
+      b.loading = false;
+      renderOne(b, quiet && !b.open ? undefined : "The search timed out. Play the video and press Reload.", true);
+    }, 55000);
     renderOne(b, quiet ? undefined : "Looking for the video qualities…");
     safeSend(
       // its own post / video link, or its own file; the page only when
@@ -1704,16 +1729,21 @@
         type: "swiftget-resolve-video",
         resolve: stream || "",
         // in a frame that is only a player: the add-in uses the page around it
-        page: ownLink(b.video) || (genericCards.has(b.video) && !quiet ? cleanLink(b.video.href) : hover || directSrc(b.video) || !TOP || inFeed() ? "" : location.href),
+        page: ownLink(b.video) || (genericCards.has(b.video) && !quiet ? cleanLink(b.video.href) : !TOP ? location.href : hover || directSrc(b.video) || inFeed() ? "" : location.href),
         // a video the mouse is on (a hover preview): its own streams, those opened since the
         // mouse came to it, are this video; the page around it is not
         hover,
         since: b.since || 0,
+        metaId: b.metaId || "",
+        refresh,
+        startApp: !quiet,
         feed: TOP && inFeed(),
         src: directSrc(b.video),
         frame: !TOP,
       },
       (res) => {
+        if (pageDismissed || theBubble !== b || (b.video !== target && !sameTargetLink(b.video, target)) || b.requestId !== requestId || videoKey(b.video) !== asked) return;
+        clearTimeout(b.lookupTimer);
         b.loading = false;
         if (quiet && !b.open) {
           // nobody pressed it meanwhile: keep what was found, say nothing about a failure
@@ -1877,7 +1907,7 @@
       return;
     }
     if (!list.length) {
-      box.appendChild(el("div", { class: "msg", text: "Looking for the video qualities…" }));
+      box.appendChild(el("div", { class: "msg", text: b.loading ? "Looking for the video qualities…" : "Play the video, then press Reload to scan its qualities." }));
       return;
     }
     const title = (list.find((m) => m.yt && m.yt.title) || {}).yt;
@@ -2285,7 +2315,7 @@
       !(fs && fs.tagName === "VIDEO") && (!fs || (b.video.nodeType === 1 && fs.contains(b.video)) || fs.shadowRoot);
     const posOk = r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth;
     const zeroRect = r.width === 0 && r.height === 0; // the page swaps the video element for a moment
-    if (!onScreen && !b.dismissed && (posOk || zeroRect || b.loading || b.hovered || b.open) && b.lastOkAt && Date.now() - b.lastOkAt < 2500 && (connected(b.video) || b.ghost)) {
+    if (!onScreen && !b.dismissed && (posOk || zeroRect) && b.lastOkAt && Date.now() - b.lastOkAt < 2500 && (connected(b.video) || b.ghost)) {
       return; // a video that changes its size while it loads: the button stays where it was
     }
     b.host.style.display = onScreen ? "block" : "none";
@@ -2412,6 +2442,7 @@
   function chooseTarget() {
     const now = Date.now();
     const b = theBubble;
+    if (cur && cur !== hiddenTarget && (!b || cur !== b.video) && targetAlive(cur)) return cur;
     // the one being worked with stays, even when the page took its video away
     if (b && b.video && (b.open || b.loading || b.hovered) && b.video !== hiddenTarget) {
       if (targetAlive(b.video)) return b.video;
@@ -2733,12 +2764,14 @@
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg.type === "swiftget-media") update(msg.items);
+    if (msg.type === "swiftget-dismiss-panel") { pageDismissed = true; removeAll(); }
     if (msg.type === "swiftget-collect-links") {
       if (!TOP) return false; // the page itself answers
       sendResponse(collectLinks(!!msg.selection));
       return true;
     }
     if (msg.type === "swiftget-open-panel") {
+      if (pageDismissed) return false;
       const v = biggestVideo();
       if (!v) return false;
       hiddenTarget = null;
@@ -2760,9 +2793,10 @@
       sendResponse({ ok: true });
       return false;
     }
-    if (msg.type === "swiftget-reset") resetAll();
+    if (msg.type === "swiftget-reset") { resetAll(); scanPageCards(); watchVideos(); }
     return false;
   });
+  safeSend({ type: "swiftget-panel-dismissed" }, (closed) => { if (closed === true) { pageDismissed = true; removeAll(); } });
   safeSend({ type: "swiftget-config" }, (res) => {
     if (!chrome.runtime.lastError && res) {
       panel = res;
@@ -2790,7 +2824,7 @@
   addEventListener("scroll", place, { passive: true, capture: true });
   addEventListener("resize", place, { passive: true });
   every(place, 700);
-  every(watchVideos, 1500);
+  every(() => { if (!document.hidden) watchVideos(); }, 2000);
   document.addEventListener("play", () => setTimeout(() => (watchVideos(), place()), 300), true);
   addEventListener("popstate", () => setTimeout(watchVideos, 500));
 })();

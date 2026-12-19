@@ -74,6 +74,8 @@ pub(crate) struct AddState {
     /// download already running in the background for this window; it is
     /// not in the list (and not "complete") until Start is pressed
     early_id: Option<u64>,
+    browsing: bool,
+    dialog_generation: u64,
     /// links that came in while the window was busy with another one
     waiting: std::collections::VecDeque<PendingOpen>,
 }
@@ -225,13 +227,14 @@ fn main() {
         let _ = unsafe { windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     }
     let data_dir = default_data_dir();
+    let after_update = std::env::args().any(|a| a == "--after-update");
     let gpu = Settings::load(&data_dir.join("settings.json")).gpu_drawing;
     // The windows are drawn by the processor unless the user chose the
     // graphics card: drawing with it needs a working OpenGL driver (without
     // one the program closed by itself), takes hundreds of MB on some cards,
     // and the progress window answered the mouse in the wrong place on some
     // Windows 10 computers.
-    if std::env::var_os("SLINT_BACKEND").is_none() && !gpu {
+    if std::env::var_os("SLINT_BACKEND").is_none() && (!gpu || after_update) {
         std::env::set_var("SLINT_BACKEND", "winit-software");
     }
     // every window is made away from the screen and comes in once drawn
@@ -316,7 +319,8 @@ fn run() -> anyhow::Result<()> {
     // started by Windows at sign-in: stay next to the clock, no window
     // --from-browser: opened by the add-in's helper for a download (the
     // download's own window comes; the list stays in the tray)
-    let background = std::env::args().any(|a| a == "--background" || a == "--from-browser");
+    let after_update = std::env::args().any(|a| a == "--after-update");
+    let background = !after_update && std::env::args().any(|a| a == "--background" || a == "--from-browser");
     let data_dir = default_data_dir();
     // the secret key of the browser add-in: made once, kept (encrypted) in
     // the settings; another program on the computer can't talk to the port
@@ -358,9 +362,13 @@ fn run() -> anyhow::Result<()> {
 
     // opened again by the program itself: the old one may still be closing
     let mut first = api::bind(port);
-    if first.is_err() && std::env::args().any(|a| a == "--restarted") {
+    if first.is_err() && std::env::args().any(|a| a == "--restarted" || a == "--after-update") {
+        if after_update && matches!(api::notify_existing(port), api::Existing::Shown) {
+            note("update: existing new instance brought to front");
+            return Ok(());
+        }
         for _ in 0..60 {
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(Duration::from_millis(100));
             first = api::bind(port);
             if first.is_ok() {
                 break;
@@ -454,11 +462,12 @@ fn run() -> anyhow::Result<()> {
                 let _ = s.save(&path);
             }
         }
-        browser::prepare_extension_folders();
-        // the browser's helper (no port in the browser): on its own thread,
-        // nothing at start waits for it
+        // Disk repair and native-host registration never delay the first window.
         let dir = data_dir.clone();
-        std::thread::spawn(move || nativehost::install(&dir));
+        std::thread::spawn(move || {
+            browser::prepare_extension_folders();
+            nativehost::install(&dir);
+        });
         got.map(|(srv, _)| srv)
     };
     let _ = &token;
@@ -722,13 +731,15 @@ fn run() -> anyhow::Result<()> {
             }
             scheduler::poll(&ui);
 
+            // Let the native picker finish before showing any completion notifications.
+            if ui.ctx.add_state.lock_ok().browsing { return; }
             // the download behind an open "Download File Info" says nothing
             // until Start is pressed
             let early = early_download(&ui.ctx);
             let completed = ui.ctx.mgr.take_completed();
-            extra::finished_well(&ui, completed.len());
-            extra::av1_tip(&ui, &completed);
             let finished: Vec<u64> = completed.into_iter().filter(|id| Some(*id) != early).collect();
+            extra::finished_well(&ui, finished.len());
+            extra::av1_tip(&ui, &finished);
             let s = ui.ctx.mgr.settings();
             // added together with others (a playlist, a batch): one window
             // once all of them are done, not one for every file
@@ -1921,27 +1932,43 @@ fn wire_add(ui: &Ui) {
         });
     }
     {
-        let w = add.as_weak();
+        let ctx = ui.ctx.clone();
         add.on_browse(move || {
-            let Some(d) = w.upgrade() else { return };
+            let Some(d) = ctx.add.upgrade() else { return };
+            let generation = {
+                let mut state = ctx.add_state.lock_ok();
+                if state.browsing { return; }
+                state.browsing = true;
+                state.dialog_generation
+            };
             let current = PathBuf::from(d.get_save_as().as_str());
-            let mut dlg = crate::winfx::file_box();
-            if let Some(dir) = current.parent().filter(|p| p.exists()) {
-                dlg = dlg.set_directory(dir);
-            }
-            if let Some(name) = current.file_name() {
-                dlg = dlg.set_file_name(name.to_string_lossy());
-            }
-            // Windows adds the file's own extension when a name is typed without it
-            if let Some(ext) = current.extension().map(|e| e.to_string_lossy().into_owned()).filter(|e| !e.is_empty()) {
-                dlg = dlg.add_filter(ext.to_ascii_uppercase(), &[ext.as_str()]).add_filter("*", &["*"]);
-            }
-            if let Some(p) = dlg.save_file() {
-                let suggested = current.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let name = p.file_name().map(|n| with_extension_of(&n.to_string_lossy(), &suggested)).unwrap_or_default();
-                let p = p.with_file_name(name);
-                d.set_save_as(p.display().to_string().into());
-            }
+            d.set_front(false);
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                // Native file pickers can block on a shell/network drive. They
+                // must not block the Slint event loop or hold AddState.
+                let mut dlg = rfd::FileDialog::new();
+                if let Some(dir) = current.parent().filter(|p| p.exists()) { dlg = dlg.set_directory(dir); }
+                if let Some(name) = current.file_name() { dlg = dlg.set_file_name(name.to_string_lossy()); }
+                if let Some(ext) = current.extension().map(|e| e.to_string_lossy().into_owned()).filter(|e| !e.is_empty()) {
+                    dlg = dlg.add_filter(ext.to_ascii_uppercase(), &[ext.as_str()]).add_filter("*", &["*"]);
+                }
+                let result = dlg.save_file();
+                let _ = slint::invoke_from_event_loop(move || {
+                    {
+                        let mut state = ctx.add_state.lock_ok();
+                        if state.dialog_generation != generation { return; }
+                        state.browsing = false;
+                    }
+                    let Some(d) = ctx.add.upgrade() else { return };
+                    if !d.window().is_visible() { return; }
+                    if let Some(p) = result {
+                        let suggested = current.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        let name = p.file_name().map(|n| with_extension_of(&n.to_string_lossy(), &suggested)).unwrap_or_default();
+                        d.set_save_as(p.with_file_name(name).display().to_string().into());
+                    }
+                });
+            });
         });
     }
     {
@@ -2843,6 +2870,8 @@ pub(crate) fn open_add_dialog(ctx: &Ctx, url: String, headers: RequestHeaders, n
         // a name from the browser is final; one guessed from the URL is not
         st.auto_path = if name_hint.is_some() { String::new() } else { path };
         st.probe_seq += 1;
+        st.dialog_generation += 1;
+        st.browsing = false;
     }
     d.set_url(url.clone().into());
     d.set_description(SharedString::new());
@@ -2897,9 +2926,13 @@ pub(crate) fn open_add_dialog(ctx: &Ctx, url: String, headers: RequestHeaders, n
 /// "Cancel" in Download File Info: the download that started meanwhile goes
 /// away completely, with its temporary files and the file itself.
 fn cancel_early(ctx: &Ctx) {
-    if let Some(id) = ctx.add_state.lock_ok().early_id.take() {
-        ctx.mgr.discard(id);
-    }
+    let id = {
+        let mut s = ctx.add_state.lock_ok();
+        s.dialog_generation += 1;
+        s.browsing = false;
+        s.early_id.take()
+    };
+    if let Some(id) = id { ctx.mgr.discard(id); }
 }
 
 /// The window is free again: show the next link that came in meanwhile.
@@ -3014,6 +3047,7 @@ fn start_probe(ctx: &Ctx, url: String) {
 /// first, when there is one).
 fn confirm_add(ui: &Ui, start: bool, there: Option<FileThere>) {
     let ctx = &ui.ctx;
+    if ctx.add_state.lock_ok().browsing { return; }
     let Some(d) = ctx.add.upgrade() else { return };
     let url = d.get_url().trim().to_string();
     if !is_download_address(&url) || url::Url::parse(&url).is_err() {
@@ -3134,8 +3168,8 @@ fn confirm_add(ui: &Ui, start: bool, there: Option<FileThere>) {
         }
     };
     let _ = d.hide();
-    open_next(ctx);
     let early = ctx.add_state.lock_ok().early_id.take();
+    open_next(ctx);
     if let Some(id) = early {
         if ctx.mgr.get(id).map(|v| v.url == url || v.parent_page.as_deref() == Some(url.as_str())).unwrap_or(false)
             || ctx.add_state.lock_ok().origin_url == url

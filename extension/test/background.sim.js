@@ -3,7 +3,7 @@
 const fs = require("fs"), path = require("path"), vm = require("vm"), assert = require("assert");
 const dir = path.join(__dirname, "..");
 const listeners = {}; const all = {}; const on = (n) => ({ addListener: (f) => { (all[n] = all[n] || []).push(f); listeners[n] = f; } });
-const session = {}; const localStore = {}; let reloads = 0; let pingExt = null; const sent = []; const tabMsgs = []; let tabUrl = "https://www.youtube.com/watch?v=AAAAAAAAAAA";
+const session = {}; const localStore = {}; const badges = {}; let reloads = 0; let pingExt = null; const sent = []; const tabMsgs = []; let tabUrl = "https://www.youtube.com/watch?v=AAAAAAAAAAA";
 const chrome = {
   storage: {
     onChanged: on("store"),
@@ -19,7 +19,7 @@ const chrome = {
   webRequest: { onHeadersReceived: on("headers"), onBeforeRequest: on("before"), onBeforeSendHeaders: on("beforeSend"), onSendHeaders: on("sendHeaders") },
   tabs: { onUpdated: on("upd"), onRemoved: on("rm"), onCreated: on("tabNew"), get: async (id) => ({ id, url: tabUrl }), query: async () => [{ id: 7 }], remove: async () => {},
           sendMessage: async (id, m) => tabMsgs.push(m) },
-  action: { setBadgeBackgroundColor: () => {}, setBadgeText: async () => {} },
+  action: { setBadgeBackgroundColor: () => {}, setBadgeText: async ({tabId,text}) => { badges[tabId] = text; } },
   runtime: { onInstalled: on("inst"), onStartup: on("start"), onMessage: on("msg"), getManifest: () => ({ version: "1.0.4" }), reload: () => { reloads++; }, getURL: (p) => "chrome-extension://sim/" + p },
   contextMenus: { removeAll: () => {}, create: () => {}, onClicked: on("ctx") },
   cookies: { getAll: async (q) => (q.storeId === "1" ? [{ name: "private", value: "yes" }] : []), getAllCookieStores: async () => [{ id: "0", tabIds: [7] }, { id: "1", tabIds: [9] }] },
@@ -196,17 +196,16 @@ const tick = () => new Promise((r) => setTimeout(r, 20));
   assert.strictEqual(reloads, 1, "same version: nothing");
   pingExt = null;
   console.log("self update: reloads once when the program has a newer add-in");
-  // a player inside a frame (Dailymotion's "geo.dailymotion.com/player/…"):
-  // the page around it is looked up, its qualities are offered
+  // Embedded players must resolve their own frame, never the enclosing page.
   {
-    const page = "https://www.dailymotion.com/video/xac78kk";
+    const page = "https://www.example.com/watch/123";
+    const frame = "https://player.example.com/embed/ABC";
     const n = ytCalls.length;
     const res = await new Promise((resolve) =>
-      listeners.msg({ type: "swiftget-resolve-video", page: "", src: "", frame: true }, { tab: { id: 21, url: page }, frameId: 4 }, resolve));
-    assert(res.items && res.items.length >= 2, "qualities of the page: " + JSON.stringify(res));
-    assert.strictEqual(ytCalls[n].url, page, "the page, not the player frame");
-    assert(!ytCalls.slice(n).some((c) => /geo\.dailymotion\.com/.test(c.url)));
-    console.log("player in a frame: uses the page's qualities");
+      listeners.msg({ type: "swiftget-resolve-video", page: "", src: "", frame: true }, { tab: { id: 21, url: page }, frameId: 4, url: frame }, resolve));
+    assert(res.items && res.items.length >= 2, "qualities of the frame: " + JSON.stringify(res));
+    assert.strictEqual(ytCalls[n].url, frame);
+    console.log("player in a frame: resolves its own URL");
   }
   // the on / off switch of the add-in's window
   {
@@ -257,6 +256,34 @@ const tick = () => new Promise((r) => setTimeout(r, 20));
       listeners.msg({ type: "swiftget-resolve-video", page: "", src: "", frame: false }, { tab: { id: 41, url: "https://unsupported.example/watch" } }, r));
     assert(res.items && res.items.length === 3, "the streams instead of an error: " + JSON.stringify(res));
     console.log("HLS qualities:", labels.join(" | "));
+  }
+  // Badge counts one video, not every quality. Frame identity keeps players separate.
+  {
+    await ctx.pushToTab(41);
+    assert.strictEqual(badges[41], "1", "HLS master counts once");
+    const hdr = [{ name: "Content-Type", value: "video/mp4" }, {name:"Content-Length",value:"200000"}];
+    listeners.headers({tabId: 42, frameId: 2, url:"https://cdn.example/asset-A_720p.mp4",statusCode:200,responseHeaders:hdr});
+    listeners.headers({tabId: 42, frameId: 3, url:"https://cdn.example/asset-B_480p.mp4",statusCode:200,responseHeaders:hdr});
+    for(let i=0;i<6;i++) await tick();
+    await ctx.pushToTab(42);
+    assert.strictEqual(badges[42],"2");
+    const scoped = await new Promise((resolve) => listeners.msg({type:"swiftget-resolve-video",frame:true}, {tab:{id:42,url:"https://example.com"},frameId:2,url:"https://player.example/a"},resolve));
+    assert(scoped.items.length && scoped.items.every(i=>i.frameId === 2),"embedded player cannot receive another frame's stream");
+    const dupe = ctx.wantedOnly([
+      {label:"720p · TS",ext:"ts",family:"A",url:"https://cdn/a.m3u8"},
+      {label:"720p · MP4",ext:"mp4",family:"A",url:"https://cdn/a.mp4"},
+      {label:"720p · MP4",ext:"mp4",family:"B",url:"https://cdn/b.mp4"}
+    ]);
+    assert.strictEqual(dupe.length,2);
+    assert.strictEqual(dupe[0].ext,"mp4");
+    assert(!ctx.wantedOnly([{label:"720p WEBM",ext:"webm",family:"C",url:"https://cdn/c.webm"}]).some(i=>!i.disabled),"non-MP4 direct video is not offered");
+    const captioned = ctx.optionItems({title:"Captioned", options:[{label:"720p MP4",quality:"720p",videoUrl:"https://cdn/c.mp4",ext:"mp4"}], subtitles:[{code:"ar",name:"Arabic"}]}, "https://example.com/watch");
+    assert.strictEqual(captioned[0].yt.subtitles[0].code,"ar");
+
+    await ctx.clearTab(42);
+    const empty = await ctx.itemsForTab(42);
+    assert.strictEqual(empty.length,0,"media rescan clears previous data");
+    console.log("badge, unique quality, frame isolation and rescan: ok");
   }
   // every Download button of the add-in goes to the program: the browser's own downloader is never used by it
 {

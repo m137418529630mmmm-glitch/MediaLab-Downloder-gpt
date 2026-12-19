@@ -143,7 +143,7 @@ function fmtSize(n) {
  */
 function buildOptions(streams, mp3Kbps) {
   const MP3_RATE = [128, 192, 256, 320].includes(mp3Kbps) ? mp3Kbps : MP3_KBPS;
-  const list = Object.values(streams || {});
+  const list = Object.values(streams || {}).filter((s) => Number.isFinite(s.dur) && s.dur >= 0 && s.dur <= 7 * 86400 && Number.isFinite(s.size) && s.size >= 0);
   if (!list.length) return [];
   const groups = new Map();
   for (const s of list) {
@@ -257,4 +257,9 @@ function cleanYoutubeTitle(title) {
 
 if (typeof module !== "undefined") {
   module.exports = { YT_ITAGS, parseStream, videoIdOf, buildOptions, cleanYoutubeTitle, fmtSize, qualityTag, MP3_KEY };
+}
+
+if (typeof globalThis !== "undefined") {
+  globalThis.MediaLabYtCore = { YT_ITAGS, parseStream, videoIdOf, buildOptions, cleanYoutubeTitle, fmtSize, qualityTag, MP3_KEY };
+  Object.assign(globalThis, globalThis.MediaLabYtCore);
 }
