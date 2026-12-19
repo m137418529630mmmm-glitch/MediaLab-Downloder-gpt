@@ -28,31 +28,25 @@ function Fetch-Verified([string]$Url, [string]$Name, [string]$Hash, [switch]$Cac
     }
     if (-not $CacheOnly) { Copy-Item -Force $target (Join-Path $Destination $Name) }
 }
-$release = Retry { Invoke-RestMethod 'https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest' -Headers @{'User-Agent'='MediaLabDownloader-build'} -TimeoutSec 60 } 'yt-dlp release metadata'
-$asset = $release.assets | Where-Object name -eq 'yt-dlp.exe' | Select-Object -First 1
-$folder = $release.assets | Where-Object name -eq 'yt-dlp_win.zip' | Select-Object -First 1
-$sums = $release.assets | Where-Object name -eq 'SHA2-256SUMS' | Select-Object -First 1
-if (-not $asset -or -not $sums) { throw 'yt-dlp.exe or its published checksums unavailable' }
+$ytBase = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download'
 $sumsFile = Join-Path $Cache 'yt-dlp-SHA2-256SUMS.txt'
-Retry { Invoke-WebRequest -Uri $sums.browser_download_url -OutFile $sumsFile -UseBasicParsing -TimeoutSec 60 } 'yt-dlp checksums'
+Retry { Invoke-WebRequest -Uri "$ytBase/SHA2-256SUMS" -OutFile $sumsFile -UseBasicParsing -TimeoutSec 60 } 'yt-dlp checksums'
 $sumLines = Get-Content -LiteralPath $sumsFile -Encoding UTF8
-function Sum-For([string]$Name, $AssetObj = $null) {
+function Sum-For([string]$Name, [switch]$Optional) {
     $pat = '^\s*([0-9a-fA-F]{64})\s+\*?(?:\./)?' + [regex]::Escape($Name) + '\s*$'
     foreach ($line in $sumLines) {
         $clean = $line.Trim().TrimStart([char]0xFEFF)
         $m = [regex]::Match($clean, $pat, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
         if ($m.Success) { return $m.Groups[1].Value.ToLowerInvariant() }
     }
-    if ($AssetObj -and $AssetObj.digest -and ($AssetObj.digest -match '^sha256:([0-9a-fA-F]{64})$')) {
-        return $Matches[1].ToLowerInvariant()
-    }
+    if ($Optional) { return $null }
     throw "Missing published checksum for $Name"
 }
-Fetch-Verified $asset.browser_download_url 'yt-dlp.exe' (Sum-For 'yt-dlp.exe' $asset)
+Fetch-Verified "$ytBase/yt-dlp.exe" 'yt-dlp.exe' (Sum-For 'yt-dlp.exe')
 # Folder build starts immediately without PyInstaller extracting on every request.
-if ($folder) {
-    $hash = Sum-For 'yt-dlp_win.zip' $folder
-    Fetch-Verified $folder.browser_download_url 'yt-dlp_win.zip' $hash -CacheOnly
+$hash = Sum-For 'yt-dlp_win.zip' -Optional
+if ($hash) {
+    Fetch-Verified "$ytBase/yt-dlp_win.zip" 'yt-dlp_win.zip' $hash -CacheOnly
     $root = Join-Path $Destination 'yt-dlp-dir'
     $version = $hash.Substring(0,16)
     $dir = Join-Path $root $version
