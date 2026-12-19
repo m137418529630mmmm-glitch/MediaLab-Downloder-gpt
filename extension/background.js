@@ -11,7 +11,7 @@
 //     the keys that skip / force MediaLab Downloader, the video panel
 
 // Chrome / Edge / Opera load yt-core.js here; Firefox lists it in its manifest
-if (typeof importScripts === "function") importScripts("yt-core.js");
+if (typeof YT_ITAGS === "undefined" && typeof importScripts === "function") { try { importScripts("yt-core.js"); } catch {} }
 
 // enabled: the on / off switch of the add-in's window (off = the browser
 // keeps its downloads and no buttons are shown on videos)
@@ -349,7 +349,10 @@ const OLD_KEYS = ["loadedStamp", "reloadedFor", "reloadedForStamp", "seenRepair"
 chrome.runtime.onInstalled.addListener(async (d) => {
   if (d.reason !== "install" && d.reason !== "update") return;
   try {
-    await chrome.storage.session.clear();
+    await chrome.storage.session.get(null).then(all => {
+      const ks = Object.keys(all).filter(k => /^(media_|yt_|res_|meta_|dismissed_)/.test(k));
+      return ks.length ? chrome.storage.session.remove(ks) : undefined;
+    });
     await chrome.storage.local.remove(OLD_KEYS.filter((k) => k !== "seenRepair"));
   } catch {
     /* nothing kept */
@@ -357,25 +360,6 @@ chrome.runtime.onInstalled.addListener(async (d) => {
   link = null;
   await rememberLoadedFiles();
 });
-
-// Firefox before 127 (115 ESR on Windows 7 / 8 / 8.1): the sites are not
-// given when the add-in is added. A "!" on its button until the user allows
-// them in its window (popup.js)
-async function sitesReminder() {
-  if (!IS_FIREFOX || !chrome.permissions) return;
-  try {
-    const has = await chrome.permissions.contains({ origins: ["<all_urls>"] });
-    await chrome.action.setBadgeText({ text: has ? "" : "!" });
-    if (!has) await chrome.action.setBadgeBackgroundColor({ color: "#d1342f" });
-  } catch {
-    /* an older Firefox without it: nothing to show */
-  }
-}
-if (IS_FIREFOX && chrome.permissions && chrome.permissions.onAdded) {
-  chrome.permissions.onAdded.addListener(sitesReminder);
-  chrome.permissions.onRemoved.addListener(sitesReminder);
-}
-sitesReminder();
 
 // ---------------------------------------------------------------- self update
 // The add-in is loaded from the program's own folder. When the program
@@ -411,6 +395,40 @@ async function rememberLoadedFiles() {
 }
 chrome.runtime.onStartup.addListener(rememberLoadedFiles);
 
+// When the add-in starts (the browser started, it was installed, updated or switched on in the
+// extensions page) its scripts are put into the pages that are already open: no reload of
+// the pages is needed. A copy of the script that is still alive in a page keeps working (the
+// new one stands down); one of the add-in's earlier run ends by itself.
+async function reinjectIntoOpenTabs() {
+  let tabs = [];
+  try {
+    tabs = await chrome.tabs.query({ url: ["http://*/*", "https://*/*"] });
+  } catch {
+    return;
+  }
+  for (const t of tabs) {
+    if (t.id == null || t.discarded || t.status === "unloaded") continue;
+    if (!t.url || !/^https?:\/\//i.test(t.url) || /^https?:\/\/(chrome\.google\.com\/webstore|chromewebstore\.google\.com|addons\.mozilla\.org)/i.test(t.url)) continue;
+    const target = { tabId: t.id, allFrames: true };
+    try {
+      await chrome.scripting.executeScript({ target, files: ["hook.js"], world: "MAIN" });
+      await chrome.scripting.executeScript({ target, files: ["early.js", "content.js"] });
+    } catch {
+      /* a page the browser keeps closed to add-ins (its store, its own pages) */
+    }
+  }
+}
+(async () => {
+  try {
+    const { reinjected } = await chrome.storage.session.get("reinjected");
+    if (reinjected) return; // the worker only woke up again: the pages were done at the start
+    await chrome.storage.session.set({ reinjected: true });
+    await reinjectIntoOpenTabs();
+  } catch {
+    /* no session storage: nothing to do */
+  }
+})();
+
 async function followOwnFiles() {
   const { loadedStamp, reloadedForStamp } = await chrome.storage.local.get(["loadedStamp", "reloadedForStamp"]);
   if (!loadedStamp) return false;
@@ -442,7 +460,10 @@ async function followAppVersion() {
       if (seenRepair !== repair) {
         await chrome.storage.local.set({ seenRepair: repair });
         if (seenRepair !== undefined) {
-          await chrome.storage.session.clear();
+          await chrome.storage.session.get(null).then(all => {
+      const ks = Object.keys(all).filter(k => /^(media_|yt_|res_|meta_|dismissed_)/.test(k));
+      return ks.length ? chrome.storage.session.remove(ks) : undefined;
+    });
           chrome.runtime.reload();
           return;
         }
@@ -1095,6 +1116,7 @@ async function justTaken(url) {
 const DECIDE_EARLY = !!(chrome.downloads.onDeterminingFilename && chrome.downloads.onDeterminingFilename.addListener);
 if (DECIDE_EARLY) {
   chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+    if (item && item.byExtensionId && typeof chrome !== "undefined" && chrome.runtime && item.byExtensionId === chrome.runtime.id) { if (typeof globalThis.__vdhOnDeterminingFilename === "function") { globalThis.__vdhOnDeterminingFilename(item, suggest); } else { try { suggest(); } catch (_) {} } return false; }
     let answered = false;
     const keep = () => {
       if (!answered) {
@@ -1235,7 +1257,6 @@ async function readTab(tabId) {
 }
 
 function optionItems(resolved, source) {
-  // the video's subtitles go with every quality (the "With subtitles" tab)
   const subtitles = resolved.subtitles || [];
   return resolved.options.map((o) => ({
     label: o.label,
@@ -1245,8 +1266,135 @@ function optionItems(resolved, source) {
 }
 
 /** Everything the page button and the popup show, in one list. */
-async function itemsForTab(tabId) {
-  const { media, yt, res } = await readTab(tabId);
+// what the page's video is called and how it looks, told by the page's script at the time the
+// mouse (or the player) came to it: the streams that open right after belong to it
+const lastHoverAt = new Map(); // tabId -> when the mouse last came to a video / card
+const metaKey = (tabId) => `metas_${tabId}`;
+async function loadMetas(tabId) {
+  const k = metaKey(tabId);
+  return (await chrome.storage.session.get(k))[k] || [];
+}
+// changes of one tab's list one after the other (two pictures arriving together must not overwrite each other)
+let metaQueue = Promise.resolve();
+function changeMetas(tabId, fn) {
+  metaQueue = metaQueue
+    .then(async () => {
+      const list = await loadMetas(tabId);
+      const out = fn(list) || list;
+      try {
+        await chrome.storage.session.set({ [metaKey(tabId)]: out });
+      } catch {
+        // the add-in's session memory is full: only the newest videos keep their pictures
+        out.slice(0, Math.max(0, out.length - 5)).forEach((m) => (m.frames = []));
+        await chrome.storage.session.set({ [metaKey(tabId)]: out });
+      }
+    })
+    .catch(() => {});
+  return metaQueue;
+}
+const STREAM_TOKEN_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\b[0-9a-f]{20,64}\b/gi;
+const NUM_ID_RE = /(?:^|[^0-9])(\d{5,12})(?=[^0-9]|$)/g;
+function tokensOfUrl(url) {
+  const out = [];
+  const raw = String(url || "");
+  for (const m of raw.matchAll(STREAM_TOKEN_RE)) out.push(m[0].toLowerCase());
+  try {
+    const path = /^https?:/i.test(raw) ? new URL(raw).pathname : raw;
+    for (const m of path.matchAll(NUM_ID_RE)) {
+      if (!out.includes(m[1])) out.push(m[1]);
+    }
+  } catch {}
+  return out;
+}
+function metaFor(list, t, claimed = null) {
+  let best = null;
+  let bestGap = Infinity;
+  for (const x of list) {
+    if (x.scan) continue;
+    if (!x.title && !x.thumb && (!x.frames || !x.frames.length)) continue;
+    if (claimed && claimed.has(x.id)) continue;
+    const d = x.t - t; // the video started before its stream was seen (up to a few seconds) or a moment after
+    if (d < -12000 || d > 3000) continue;
+    if (Math.abs(d) < bestGap) {
+      bestGap = Math.abs(d);
+      best = x;
+    }
+  }
+  if (!best && claimed) return metaFor(list, t, null);
+  return best;
+}
+function matchMetaForMedia(metaList, m, familyMap, claimedIds) {
+  const fam = streamFamily(m.url);
+  if (familyMap && familyMap.has(fam)) return familyMap.get(fam);
+  const urlTokens = tokensOfUrl(m.url);
+  let mt = null;
+  // 1. Direct token / UUID match against metaList keys, thumb, or href
+  if (urlTokens.length) {
+    mt = metaList.find((x) => {
+      const k = [
+        ...(Array.isArray(x.keys) ? x.keys : []),
+        ...tokensOfUrl(x.thumb),
+        ...tokensOfUrl(x.href),
+      ];
+      return k.some((tok) => urlTokens.includes(tok));
+    });
+  }
+  // 2. Direct meta attached when stream was seen
+  if (!mt && m.meta && (m.meta.title || m.meta.thumb)) {
+    mt = metaList.find((x) => x.id === m.meta.id) || m.meta;
+  }
+  // 3. Timestamp proximity match (against live video/hover events)
+  if (!mt && m.t) {
+    mt = metaFor(metaList, m.t, claimedIds);
+  }
+  // 4. Fallback to unclaimed scanned card on the page
+  if (!mt && claimedIds) {
+    mt = metaList.find((x) => !claimedIds.has(x.id) && (x.title || x.thumb));
+  }
+  if (mt && mt.id && claimedIds) claimedIds.add(mt.id);
+  if (mt && familyMap) familyMap.set(fam, mt);
+  return mt;
+}
+function streamAttrs(metaList, m, familyMap, claimedIds) {
+  const mt = matchMetaForMedia(metaList, m, familyMap, claimedIds);
+  const name = (mt && mt.title) || m.name || "";
+  const metaId = (mt && mt.id) || m.metaId || "";
+  const thumb = (mt && mt.thumb && /^https?:/i.test(mt.thumb) ? mt.thumb : "") || (m.thumb && /^https?:/i.test(m.thumb) ? m.thumb : "");
+  return {
+    t: m.t || 0,
+    family: streamFamily(m.url),
+    ...(m.previewSeg ? { previewSeg: m.previewSeg } : {}),
+    ...(m.previewSegs && m.previewSegs.length ? { previewSegs: m.previewSegs } : {}),
+    ...(m.initSeg ? { initSeg: m.initSeg } : {}),
+    ...(name ? { name } : {}),
+    ...(metaId ? { metaId } : {}),
+    // seen = the mouse was on this video / it is the page's player (the previews of a grid that
+    // nobody stood on are not listed)
+    ...(mt ? { seen: !!mt.hover } : {}),
+    ...(thumb ? { thumb } : {}),
+  };
+}
+function streamFamily(url) {
+  try {
+    const u = new URL(url);
+    // an id of the video in the address (a uuid, a long hex / numeric asset id): all its streams are one video
+    const id = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{20,}/i.exec(u.pathname);
+    if (id) return u.host + "/" + id[0].toLowerCase();
+    const numId = /(?:^|[^0-9])(\d{5,12})(?=[^0-9]|$)/.exec(u.pathname);
+    if (numId) return u.host + "/id-" + numId[1];
+    // distinct files in the same CDN directory (e.g. preview-foo.mp4 vs preview-bar.mp4) stay separate
+    const cleanPath = u.pathname.replace(/(?:[_-](?:1080|720|540|480|360|240|4k|hd|sd|low|high|med)p?)+(?=\.[a-z0-9]{2,5}$)/i, "");
+    return u.host + cleanPath;
+  } catch {
+    return url;
+  }
+}
+
+async function itemsForTab(tabId, since = 0) {
+  const tabState = await readTab(tabId);
+  const metaList = await loadMetas(tabId);
+  const { yt, res } = since ? {} : tabState; // since: only the streams opened since then
+  const media = since ? tabState.media.filter((m) => (m.t || 0) >= since - 1500) : tabState.media;
   const items = [];
   if (res && !yt) {
     if (res.resolved && res.resolved.options.length) {
@@ -1290,12 +1438,15 @@ async function itemsForTab(tabId) {
   }
   const resolvedFound = items.some((i) => i.yt);
   let hlsAsked = false;
+  const familyMap = new Map();
+  const claimedIds = new Set();
   for (const m of media) {
     // when the app already found the real qualities, raw streams are noise
     if (resolvedFound && /HLS|DASH|video/i.test(m.type)) continue;
+    const common = streamAttrs(metaList, m, familyMap, claimedIds);
     if (m.dash) {
       // its qualities are read by the app when it is clicked
-      items.push({ label: "Video stream (DASH) · choose a quality", sub: m.url, resolve: m.url, ext: "mp4" });
+      items.push({ label: "Video stream (DASH) · choose a quality", sub: m.url, resolve: m.url, ext: "mp4", ...common });
       continue;
     }
     if (m.type === "HLS stream") {
@@ -1304,7 +1455,7 @@ async function itemsForTab(tabId) {
       if (m.master && !m.master.separateAudio) {
         // every quality of the stream, read from its playlist
         for (const v of m.master.variants) {
-          items.push({ label: `${hlsLabel(v)} · MP4 · stream`, sub: v.url, url: v.url, ext: "ts" });
+          items.push({ label: `${hlsLabel(v)} · MP4 · stream`, sub: v.url, url: v.url, ext: "ts", ...common });
         }
         continue;
       }
@@ -1315,14 +1466,15 @@ async function itemsForTab(tabId) {
           sub: m.url,
           resolve: m.url,
           ext: "mp4",
+          ...common,
         });
         continue;
       }
       // saved as an MP4 file; the quality first when the address tells it
-      items.push({ label: `${qualityOf(m.url) || "Video"} · MP4 · stream`, sub: m.url, url: m.url, ext: "ts" });
+      items.push({ label: `${qualityOf(m.url) || "Video"} · MP4 · stream`, sub: m.url, url: m.url, ext: "ts", ...common });
       if (!hlsAsked && !m.media) {
         hlsAsked = true;
-        items.push({ label: "Other qualities of this stream…", sub: m.url, resolve: m.url, ext: "mp4" });
+        items.push({ label: "Other qualities of this stream…", sub: m.url, resolve: m.url, ext: "mp4", ...common });
       }
       continue;
     }
@@ -1332,9 +1484,38 @@ async function itemsForTab(tabId) {
       sub: m.url,
       url: m.url,
       ext: m.ext,
+      size: m.size || 0,
+      audio: /^audio\//i.test(m.type || ""),
+      ...common,
     });
   }
-  return items;
+  return wantedOnly(items);
+}
+
+/**
+ * What the menus offer: H.264 MP4 video (what Premiere and every editor opens), up to 1080p,
+ * and MP3 for sound. WEBM / VP9 / AV1 / 4K are left out; a site that gives nothing else still
+ * shows what it gives.
+ */
+function wantedOnly(list) {
+  const real = list.filter((i) => !i.disabled);
+  const rest = list.filter((i) => i.disabled);
+  const ext = (i) => String((i.yt && i.yt.ext) || i.ext || "").toLowerCase();
+  const codec = (i) => String((i.yt && i.yt.codec) || "").toUpperCase();
+  const high = (i) => {
+    const m = /(\d{3,4})p/i.exec((i.yt && i.yt.quality) || i.label || "");
+    return m ? Number(m[1]) : 0;
+  };
+  const isAudio = (i) => (i.yt ? i.yt.quality === "audio" || i.yt.quality === "mp3" : !!i.audio);
+  let video = real.filter((i) => !isAudio(i));
+  let audio = real.filter(isAudio);
+  const plain = video.filter((i) => !/VP9|VP8|AV1|HEVC|H\.265/.test(codec(i)) && !/^(webm|mkv|ogv|flv)$/.test(ext(i)));
+  if (plain.length) video = plain;
+  const upTo1080 = video.filter((i) => !high(i) || high(i) <= 1080);
+  if (upTo1080.length) video = upTo1080;
+  const mp3 = audio.filter((i) => ext(i) === "mp3" || (i.yt && i.yt.quality === "mp3"));
+  if (mp3.length) audio = mp3;
+  return [...video, ...audio, ...rest];
 }
 
 /** "720p" when a stream's address says which quality it is. */
@@ -1350,25 +1531,37 @@ function qualityOf(url) {
 }
 
 async function pushToTab(tabId) {
-  const { enabled } = await getOpts();
-  if (!enabled) {
-    // switched off: no buttons on the page, "off" on the add-in's icon
-    chrome.action.setBadgeBackgroundColor({ color: "#8a94a3" });
-    chrome.action.setBadgeText({ tabId, text: "off" }).catch(() => {});
-    chrome.tabs.sendMessage(tabId, { type: "swiftget-media", items: [] }).catch(() => {});
-    return;
-  }
-  const items = await itemsForTab(tabId);
-  const count = items.filter((i) => !i.disabled).length;
-  chrome.action.setBadgeBackgroundColor({ color: "#1f6feb" });
-  chrome.action.setBadgeText({ tabId, text: count ? String(count) : "" }).catch(() => {});
-  chrome.tabs.sendMessage(tabId, { type: "swiftget-media", items }).catch(() => {});
+  try {
+    const { enabled } = await getOpts();
+    if (!enabled) {
+      // switched off: no buttons on the page, "off" on the add-in's icon
+      Promise.resolve(chrome.action.setBadgeBackgroundColor({ color: "#8a94a3" })).catch(() => {});
+      Promise.resolve(chrome.action.setBadgeText({ tabId, text: "off" })).catch(() => {});
+      Promise.resolve(chrome.tabs.sendMessage(tabId, { type: "swiftget-media", items: [] })).catch(() => {});
+      return;
+    }
+    const items = await itemsForTab(tabId);
+    // Badge count is managed by the Media ("الوسائط") engine
+    Promise.resolve(chrome.tabs.sendMessage(tabId, { type: "swiftget-media", items })).catch(() => {});
+  } catch {}
 }
 
-async function clearTab(tabId) {
-  await chrome.storage.session.remove([`media_${tabId}`, `yt_${tabId}`, `res_${tabId}`]);
+// keepFresh: a page that changes without a reload (Artlist, YouTube...) already asks for its new
+// video's stream a moment before the browser tells the add-in that the address changed:
+// what was seen in that moment belongs to the new page and is kept
+async function clearTab(tabId, keepFresh = false) {
+  const key = `media_${tabId}`;
+  if (!keepFresh) await chrome.storage.session.remove(metaKey(tabId));
+  let keep = [];
+  if (keepFresh) {
+    const cur = (await chrome.storage.session.get(key))[key] || [];
+    keep = cur.filter((m) => (m.t || 0) >= Date.now() - 1500);
+  }
+  await chrome.storage.session.remove([key, `yt_${tabId}`, `res_${tabId}`]);
+  if (keep.length) await chrome.storage.session.set({ [key]: keep });
   chrome.action.setBadgeText({ tabId, text: "" }).catch(() => {});
-  chrome.tabs.sendMessage(tabId, { type: "swiftget-media", items: [] }).catch(() => {});
+  if (keep.length) pushToTab(tabId);
+  else chrome.tabs.sendMessage(tabId, { type: "swiftget-media", items: [] }).catch(() => {});
 }
 
 // ---------------------------------------------------------------- 2. media sniffer
@@ -1383,15 +1576,63 @@ function headerMap(list) {
   return out;
 }
 
+// the on / off switch, kept at hand: nothing is caught while it is off
+let enabledNow = true;
+chrome.storage.local.get({ enabled: true }, (o) => {
+  if (chrome.runtime && chrome.runtime.lastError) return;
+  enabledNow = !o || o.enabled !== false;
+});
+chrome.storage.onChanged.addListener((ch, area) => {
+  if (area === "local" && ch.enabled) enabledNow = ch.enabled.newValue !== false;
+});
+
 async function addMedia(tabId, item) {
+  if (!enabledNow) return;
   const key = `media_${tabId}`;
   const current = (await chrome.storage.session.get(key))[key] || [];
-  if (current.some((m) => m.url === item.url)) return;
+  item.t = Date.now(); // when it was seen: which video it belongs to is told by this
+  const same = current.find((m) => m.url === item.url);
+  if (same) {
+    // the same stream opened again (a preview played again): it is the newest again
+    same.t = item.t;
+    if (item.meta && (item.meta.title || item.meta.thumb)) same.meta = item.meta;
+    await chrome.storage.session.set({ [key]: current });
+    return;
+  }
   current.push(item);
-  while (current.length > 15) current.shift();
+  while (current.length > 25) current.shift();
   await chrome.storage.session.set({ [key]: current });
   pushToTab(tabId);
   if (item.type === "HLS stream") readHls(tabId, item.url).catch(() => {});
+}
+
+function parseHlsMediaPreview(text, base) {
+  const lines = text.split(/\r?\n/).map((l) => l.trim());
+  let initSeg = "";
+  const segs = [];
+  for (const l of lines) {
+    if (!l) continue;
+    if (/^#EXT-X-MAP:/i.test(l)) {
+      const m = /URI=["']([^"']+)["']/i.exec(l);
+      if (m && m[1]) {
+        try {
+          initSeg = new URL(m[1], base).toString();
+        } catch {}
+      }
+      continue;
+    }
+    if (l.startsWith("#")) continue;
+    try {
+      const u = new URL(l, base).toString();
+      if (/^https?:/i.test(u) && !/\.m3u8(\?|$)/i.test(u)) segs.push(u);
+    } catch {}
+  }
+  if (!segs.length) return null;
+  const mid = segs[Math.floor(segs.length / 2)];
+  const p1 = segs[Math.min(1, segs.length - 1)];
+  const p3 = segs[Math.floor(segs.length * 0.75)];
+  const previewSegs = [...new Set([mid, p1, p3].filter(Boolean))];
+  return { previewSeg: mid, previewSegs, initSeg };
 }
 
 /**
@@ -1439,30 +1680,78 @@ function parseHlsMaster(text, base) {
 }
 
 async function readHls(tabId, url) {
-  const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), 8000);
-  let text = "";
+  let tabUrl = "";
   try {
-    const r = await fetch(url, { credentials: "include", signal: ctl.signal });
-    if (!r.ok) return;
-    text = (await r.text()).slice(0, 512 * 1024);
-  } finally {
-    clearTimeout(timer);
-  }
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    tabUrl = (tab && tab.url) || "";
+    if (tabUrl) await previewRules(url, tabUrl);
+  } catch {}
+  const fetchText = async (u) => {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 8000);
+    try {
+      if (tabUrl) await previewRules(u, tabUrl).catch(() => {});
+      const r = await fetch(u, { credentials: "include", signal: ctl.signal });
+      if (!r.ok) return "";
+      return (await r.text()).slice(0, 512 * 1024);
+    } catch {
+      return "";
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const text = await fetchText(url);
   if (!/^\s*#EXTM3U/.test(text)) return;
   const master = parseHlsMaster(text, url);
+  let masterPv = null;
+  if (master && master.variants.length) {
+    const pick = master.variants[master.variants.length - 1] || master.variants[0];
+    const subText = await fetchText(pick.url);
+    if (/^\s*#EXTM3U/.test(subText)) masterPv = parseHlsMediaPreview(subText, pick.url);
+  }
   const key = `media_${tabId}`;
   const current = (await chrome.storage.session.get(key))[key] || [];
   const me = current.find((m) => m.url === url);
   if (!me) return;
   if (master) {
     me.master = master;
+    if (masterPv) {
+      me.previewSeg = masterPv.previewSeg;
+      me.previewSegs = masterPv.previewSegs;
+      me.initSeg = masterPv.initSeg;
+    }
     // the quality lists the player opened by itself: shown under the master
     const inside = new Set(master.variants.map((v) => v.url));
-    for (const m of current) if (m !== me && inside.has(m.url)) m.child = true;
+    const fam = streamFamily(url);
+    for (const m of current) {
+      if (m !== me && (inside.has(m.url) || (m.media && streamFamily(m.url) === fam))) {
+        m.child = true;
+        if (m.previewSeg && !me.previewSeg) {
+          me.previewSeg = m.previewSeg;
+          me.previewSegs = m.previewSegs;
+          me.initSeg = m.initSeg;
+        }
+      }
+    }
   } else {
     me.media = true;
-    if (current.some((m) => m.master && m.master.variants.some((v) => v.url === url))) me.child = true;
+    const pv = parseHlsMediaPreview(text, url);
+    if (pv) {
+      me.previewSeg = pv.previewSeg;
+      me.previewSegs = pv.previewSegs;
+      me.initSeg = pv.initSeg;
+    }
+    const fam = streamFamily(url);
+    for (const m of current) {
+      if (m.master && (m.master.variants.some((v) => v.url === url) || streamFamily(m.url) === fam)) {
+        me.child = true;
+        if (pv && !m.previewSeg) {
+          m.previewSeg = pv.previewSeg;
+          m.previewSegs = pv.previewSegs;
+          m.initSeg = pv.initSeg;
+        }
+      }
+    }
   }
   await chrome.storage.session.set({ [key]: current });
   pushToTab(tabId);
@@ -1490,7 +1779,7 @@ chrome.webRequest.onHeadersReceived.addListener(
     const isMedia = MEDIA_TYPE.test(type) && !type.includes("mp2t"); // skip HLS chunks
     if (!isHls && !isDash && !isMedia) return;
     if (isDash) {
-      addMedia(d.tabId, { url, type: "DASH stream", size: 0, ext: "mp4", dash: true });
+      addMedia(d.tabId, { url, type: "DASH stream", size: 0, ext: "mp4", dash: true }).catch(() => {});
       return;
     }
     // byte-range pieces of a bigger stream can't be saved as a file
@@ -1500,14 +1789,15 @@ chrome.webRequest.onHeadersReceived.addListener(
     const cr = /\/(\d+)\s*$/.exec(h["content-range"] || "");
     if (cr) size = Number(cr[1]);
     else if (h["content-length"]) size = Number(h["content-length"]);
-    if (isMedia && size > 0 && size < 300 * 1024) return; // tiny clips, ads, sounds
+    // tiny tracking beacons are left out, while stock preview clips and SFX are kept
+    if (isMedia && size > 0 && size < (/^audio\//i.test(type) ? 16 : 40) * 1024) return;
 
     addMedia(d.tabId, {
       url,
       type: isHls ? "HLS stream" : type.split(";")[0],
       size,
       ext: isHls ? "ts" : (type.split("/")[1] || "mp4").split(";")[0].replace("x-matroska", "mkv").replace("mpeg", "mp3"),
-    });
+    }).catch(() => {});
   },
   { urls: ["<all_urls>"] },
   ["responseHeaders"]
@@ -1561,7 +1851,7 @@ chrome.webRequest.onBeforeRequest.addListener(
     if (!seen) seenStreams.set(d.tabId, (seen = new Set()));
     if (seen.has(sk)) return;
     seen.add(sk);
-    addYoutubeStream(d.tabId, stream);
+    addYoutubeStream(d.tabId, stream).catch(() => {});
   },
   { urls: ["*://*.googlevideo.com/videoplayback*"] }
 );
@@ -1593,8 +1883,6 @@ async function downloadVideo(option, pageTitle, pageUrl, clip, store, subs) {
   });
 }
 
-// "Subtitles": only the subtitles of a video, saved by the app in its video
-// folder (a little while: the app asks the site for each of them)
 async function sendSubtitles(page, langs, format, title) {
   if (!/^https?:/i.test(page || "") || !Array.isArray(langs) || !langs.length) throw new Error("no subtitles were chosen");
   const { port } = await getOpts();
@@ -1603,13 +1891,73 @@ async function sendSubtitles(page, langs, format, title) {
     {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-SwiftGet": "1" },
-      body: JSON.stringify({ url: page, langs, format: format === "vtt" ? "vtt" : "srt", title: cleanYoutubeTitle(title || "") }),
+      body: JSON.stringify({ url: page, langs, format: format === "vtt" ? "vtt" : "srt", title: title || "" }),
     },
     125000
   );
   const data = await r.json();
   if (!data.ok) throw new Error(data.error || "no subtitles");
   return data;
+}
+
+const qualityHeight = (i) => {
+  const m = /(\d{3,4})p/i.exec((i.yt && i.yt.quality) || i.label || "");
+  return m ? Number(m[1]) : 0;
+};
+
+/** The popup's link box: a YouTube video and a quality ("best", "1080p", "720p", "mp3"). */
+async function quickDownload(link, quality) {
+  let host = "";
+  try {
+    host = new URL(link).hostname;
+  } catch {
+    throw new Error("This is not a link");
+  }
+  if (!isYoutube(link) || !videoIdOf(link)) throw new Error("YouTube video links only");
+  const page = videoPage(link);
+  const r = await askApp(page, undefined, true);
+  if (!(r.resolved && r.resolved.options.length)) throw new Error(r.resolveError || "Can't get this video");
+  const list = wantedOnly(optionItems(r.resolved, page)).filter((i) => i.yt);
+  const videos = list.filter((i) => i.yt.quality !== "audio" && i.yt.quality !== "mp3");
+  let pick;
+  if (quality === "mp3") {
+    pick = list.find((i) => i.yt.quality === "mp3") || list.find((i) => i.yt.quality === "audio");
+  } else if (quality === "best") {
+    pick = videos[0];
+  } else {
+    const h = parseInt(quality, 10) || 0;
+    pick = videos.find((i) => qualityHeight(i) === h) || videos.find((i) => qualityHeight(i) < h) || videos[videos.length - 1];
+  }
+  if (!pick) throw new Error("No quality of this video fits");
+  await downloadVideo(pick.yt, r.resolved.title, page, null, undefined);
+  return { title: r.resolved.title || "", label: pick.label };
+}
+
+/** Referer / Origin for the add-in's own requests of one sound (the popup's play button). */
+async function previewRules(url, referrer) {
+  if (!/^https?:/i.test(url) || !/^https?:/i.test(referrer)) return;
+  if (!chrome.declarativeNetRequest || !chrome.declarativeNetRequest.updateSessionRules) return;
+  const u = new URL(url);
+  let hash = 0;
+  for (const c of u.host) hash = (hash * 31 + c.charCodeAt(0)) % 90000;
+  const id = 9000000 + hash;
+  await chrome.declarativeNetRequest.updateSessionRules({
+    removeRuleIds: [id],
+    addRules: [
+      {
+        id,
+        priority: 1,
+        action: {
+          type: "modifyHeaders",
+          requestHeaders: [
+            { header: "Referer", operation: "set", value: referrer },
+            { header: "Origin", operation: "set", value: new URL(referrer).origin },
+          ],
+        },
+        condition: { urlFilter: `||${u.host}`, tabIds: [-1], resourceTypes: ["media", "xmlhttprequest", "image", "other"] },
+      },
+    ],
+  });
 }
 
 async function sendPlaylist(url) {
@@ -1627,13 +1975,93 @@ async function sendPlaylist(url) {
 chrome.storage.onChanged.addListener((ch, area) => {
   if (area !== "local" || !ch.enabled) return;
   chrome.action.setBadgeText({ text: ch.enabled.newValue === false ? "off" : "" }).catch(() => {});
-  chrome.tabs.query({}).then((tabs) => tabs.forEach((t) => t.id != null && pushToTab(t.id))).catch(() => {});
+  restartAll(ch.enabled.newValue !== false).catch(() => {});
 });
+
+// Off and on again = a restart of the add-in: everything it found or kept is forgotten, the
+// program is looked for again, and every page starts over (no reload of the page needed).
+async function restartAll(on) {
+  askCache.clear();
+  askBusy.clear();
+  resolving.clear();
+  seenStreams.clear();
+  try {
+    const all = await chrome.storage.session.get(null);
+    const keys = Object.keys(all).filter((k) => /^(media|yt|res|metas)_\d+$/.test(k));
+    if (keys.length) await chrome.storage.session.remove(keys);
+  } catch {
+    /* nothing kept */
+  }
+  if (on) await reconnect().catch(() => {});
+  const tabs = await chrome.tabs.query({}).catch(() => []);
+  for (const t of tabs) {
+    if (t.id == null) continue;
+    chrome.action.setBadgeText({ tabId: t.id, text: "" }).catch(() => {});
+    chrome.tabs.sendMessage(t.id, { type: "swiftget-reset" }).catch(() => {});
+    if (on && t.url && isYoutube(t.url) && videoIdOf(t.url)) resolveYoutube(t.id, t.url).catch(() => {});
+  }
+}
 
 // Ask the app (yt-dlp) for the qualities of a video page.
 const resolving = new Map(); // tabId -> page being resolved
 
+// What the app found for a video page is kept for a while (the same video is asked again when
+// the mouse rests on it, and again when it is pressed): the second time it is instant. Only one
+// request per video is on its way at a time; failures are never kept.
+const askCache = new Map(); // page -> { at, value }
+const askBusy = new Map(); // page -> promise
+const ASK_KEEP_MS = 10 * 60 * 1000;
+let askActive = 0;
+const askWaiters = [];
+
+/** The same video is one address: "watch?v=ID&list=…&pp=…" and "shorts/ID" ask for the video alone. */
+function videoPage(page) {
+  try {
+    if (isYoutube(page)) {
+      const id = videoIdOf(page);
+      if (id) return `https://www.youtube.com/watch?v=${id}`;
+    }
+  } catch {
+    /* keep it as it is */
+  }
+  return page;
+}
+
 async function askApp(page, referer, startApp = false) {
+  const key = videoPage(page);
+  const hit = askCache.get(key);
+  if (hit && Date.now() - hit.at < ASK_KEEP_MS) return hit.value;
+  if (askBusy.has(key)) return askBusy.get(key);
+  const run = (async () => {
+    // at most a few at a time: the mouse resting on many videos one after the other
+    // must not start a crowd of look-ups
+    while (askActive >= 4) await new Promise((r) => askWaiters.push(r));
+    askActive++;
+    let value;
+    try {
+      try {
+        value = await askAppNow(key, referer, startApp);
+      } catch (e) {
+        // a slow or dropped answer: once more, at once (the program keeps what it already read)
+        if (!(await appAlive())) throw e;
+        value = await askAppNow(key, referer, startApp);
+      }
+    } finally {
+      askActive--;
+      const next = askWaiters.shift();
+      if (next) next();
+    }
+    if (value.resolved && value.resolved.options.length) {
+      askCache.set(key, { at: Date.now(), value });
+      while (askCache.size > 120) askCache.delete(askCache.keys().next().value);
+    }
+    return value;
+  })().finally(() => askBusy.delete(key));
+  askBusy.set(key, run);
+  return run;
+}
+
+async function askAppNow(page, referer, startApp = false) {
   const { port } = await getOpts();
   const r = await fetchWithTimeout(
     apiUrl(port, "/resolve"),
@@ -1643,7 +2071,7 @@ async function askApp(page, referer, startApp = false) {
       headers: { "Content-Type": "application/json", "X-SwiftGet": "1" },
       body: JSON.stringify({ url: page, cookieList: await cookieList(referer || page), referer: referer || null }),
     },
-    90000
+    60000
   );
   const data = await r.json();
   return data.ok
@@ -1715,6 +2143,12 @@ async function resolvePage(tabId, page, embedded = false) {
 
 /** The bubble of a video that is not the page's main one was clicked. */
 async function resolveOneVideo(msg, tab) {
+  const r = await resolveOneVideoRaw(msg, tab);
+  if (r && r.items) r.items = wantedOnly(r.items);
+  return r;
+}
+
+async function resolveOneVideoRaw(msg, tab) {
   if (isTelegramStream(msg.src) || isTelegramStream(msg.resolve)) return { error: telegramText() };
   // a DASH stream of the page: its own qualities
   if (msg.resolve && /^https?:/i.test(msg.resolve)) {
@@ -1750,10 +2184,12 @@ async function resolveOneVideo(msg, tab) {
     if (found.length) return { items: found };
     return { error: "Open the video first (click the time next to the name above the video), then press the button again." };
   }
-  if (msg.src && /^https?:/i.test(msg.src)) {
+  // a hover preview's own file is a short low-quality clip: never offered for a video whose
+  // page / link is known
+  if (msg.src && /^https?:/i.test(msg.src) && !msg.page) {
     items.push({ label: "Video file", sub: msg.src, url: msg.src, ext: (/\.(\w{2,4})(\?|$)/.exec(msg.src) || [])[1] || "mp4" });
   }
-  const page = msg.page || (msg.src && !msg.frame ? "" : tab && tab.url);
+  const page = msg.page || (msg.hover || (msg.src && !msg.frame) ? "" : tab && tab.url);
   let problem = "";
   if (page && /^https?:/i.test(page)) {
     try {
@@ -1766,11 +2202,23 @@ async function resolveOneVideo(msg, tab) {
     }
   }
   if (items.length) return { items };
-  // the page is nothing the app knows (a player of its own): the streams the
-  // player opened are this video
-  const found = tab ? (await itemsForTab(tab.id)).filter((i) => !i.disabled && !i.yt) : [];
-  if (found.length) return { items: found };
-  if (/unsupported url/i.test(problem)) return { error: "Play the video for a moment, then press the button again." };
+  // the page is nothing the app knows (a player of its own): the streams the player opened are
+  // this video. For a video the mouse is on only the streams opened since the mouse came to it
+  // count (the others are other videos); its preview takes a moment to start, so wait for it.
+  if (tab) {
+    const since = Number(msg.since) || 0;
+    const wait = msg.hover ? 7000 : 1500;
+    const until = Date.now() + wait;
+    for (;;) {
+      const found = (await itemsForTab(tab.id, msg.hover ? since : 0)).filter((i) => !i.disabled && !i.yt);
+      if (found.length) return { items: found };
+      if (Date.now() >= until) break;
+      await new Promise((r) => setTimeout(r, 350));
+    }
+  }
+  if (/unsupported url/i.test(problem) || (msg.hover && !problem)) {
+    return { error: "No stream yet. Keep the mouse on the video until it plays, then press the button again." };
+  }
   if (isDrm(problem)) return { error: drmText(), drm: true };
   return { error: problem || "Can't get this video" };
 }
@@ -1778,48 +2226,54 @@ async function resolveOneVideo(msg, tab) {
 // ---------------------------------------------------------------- tab lifecycle
 
 chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
-  if (!info.url) return;
-  const ytKey = `yt_${tabId}`;
-  const { [ytKey]: yt } = await chrome.storage.session.get(ytKey);
-  const newId = videoIdOf(info.url);
-  if (yt && newId && yt.videoId === newId) return; // same video (e.g. timestamp change)
-  seenStreams.delete(tabId);
-  const resKey = `res_${tabId}`;
-  const { [resKey]: res } = await chrome.storage.session.get(resKey);
-  if (info.status === "loading" || yt || res) await clearTab(tabId);
-  if (newId && isYoutube(info.url)) resolveYoutube(tabId, info.url);
+  try {
+    if (!info.url) return;
+    const ytKey = `yt_${tabId}`;
+    const { [ytKey]: yt } = await chrome.storage.session.get(ytKey);
+    const newId = videoIdOf(info.url);
+    if (yt && newId && yt.videoId === newId) return; // same video (e.g. timestamp change)
+    seenStreams.delete(tabId);
+    const resKey = `res_${tabId}`;
+    const { [resKey]: res } = await chrome.storage.session.get(resKey);
+    if (info.status === "loading" || yt || res) await clearTab(tabId, true);
+    if (newId && isYoutube(info.url)) resolveYoutube(tabId, info.url).catch(() => {});
+  } catch {}
 });
 chrome.tabs.onRemoved.addListener((tabId) => {
   seenStreams.delete(tabId);
-  chrome.storage.session.remove([`media_${tabId}`, `yt_${tabId}`, `res_${tabId}`]);
+  Promise.resolve(chrome.storage.session.remove([`media_${tabId}`, `yt_${tabId}`, `res_${tabId}`, metaKey(tabId)])).catch(() => {});
 });
 
 // ---------------------------------------------------------------- 4. context menu
 
 function makeMenus() {
-  chrome.contextMenus.removeAll(() => {
-    chrome.contextMenus.create({ id: "swiftget-link", title: "Download with MediaLab Downloader", contexts: ["link"] });
-    chrome.contextMenus.create({
-      id: "swiftget-media",
-      title: "Download this media with MediaLab Downloader",
-      contexts: ["video", "audio", "image"],
+  const quietErr = () => void (chrome.runtime && chrome.runtime.lastError);
+  try {
+    chrome.contextMenus.removeAll(() => {
+      quietErr();
+      chrome.contextMenus.create({ id: "swiftget-link", title: "Download with MediaLab Downloader", contexts: ["link"] }, quietErr);
+      chrome.contextMenus.create({
+        id: "swiftget-media",
+        title: "Download this media with MediaLab Downloader",
+        contexts: ["video", "audio", "image"],
+      }, quietErr);
+      chrome.contextMenus.create({
+        id: "swiftget-video",
+        title: "Download video with MediaLab Downloader",
+        contexts: ["page", "video", "frame"],
+      }, quietErr);
+      chrome.contextMenus.create({
+        id: "swiftget-all",
+        title: "Download all links with MediaLab Downloader",
+        contexts: ["page", "frame", "link", "image"],
+      }, quietErr);
+      chrome.contextMenus.create({
+        id: "swiftget-selected",
+        title: "Download selected links with MediaLab Downloader",
+        contexts: ["selection"],
+      }, quietErr);
     });
-    chrome.contextMenus.create({
-      id: "swiftget-video",
-      title: "Download video with MediaLab Downloader",
-      contexts: ["page", "video", "frame"],
-    });
-    chrome.contextMenus.create({
-      id: "swiftget-all",
-      title: "Download all links with MediaLab Downloader",
-      contexts: ["page", "frame", "link", "image"],
-    });
-    chrome.contextMenus.create({
-      id: "swiftget-selected",
-      title: "Download selected links with MediaLab Downloader",
-      contexts: ["selection"],
-    });
-  });
+  } catch {}
 }
 chrome.runtime.onInstalled.addListener(makeMenus);
 chrome.runtime.onStartup.addListener(makeMenus);
@@ -1899,27 +2353,237 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         .catch((e) => sendResponse({ ok: false, error: String((e && e.message) || e) }));
       return true;
     case "swiftget-get-media":
-      itemsForTab(msg.tabId).then(sendResponse);
+      itemsForTab(msg.tabId).then(sendResponse).catch(() => sendResponse([]));
       return true;
+    case "swiftget-get-pics": {
+      // the small pictures of the videos the popup shows (asked once, not with every refresh)
+      loadMetas(Number(msg.tabId))
+        .then((list) => {
+          const out = {};
+          for (const m of list) if ((msg.ids || []).includes(m.id)) out[m.id] = { thumb: m.thumb || "", frames: m.frames || [] };
+          sendResponse(out);
+        })
+        .catch(() => sendResponse({}));
+      return true;
+    }
+    case "swiftget-clear-tab": {
+      // the popup's "start again": what was caught on this page is forgotten (the page is not reloaded)
+      const tabId = Number(msg.tabId);
+      clearTab(tabId, false)
+        .then(() => chrome.tabs.sendMessage(tabId, { type: "swiftget-reset" }).catch(() => {}))
+        .then(() => sendResponse({ ok: true }))
+        .catch(() => sendResponse({ ok: false }));
+      return true;
+    }
+    case "swiftget-quick-download": {
+      // the link box of the popup: a YouTube link and a quality go to the program at once
+      quickDownload(String(msg.link || "").trim(), String(msg.quality || "best"))
+        .then((r) => sendResponse({ ok: true, ...r }))
+        .catch((e) => sendResponse({ ok: false, error: String((e && e.message) || e) }));
+      return true;
+    }
+    case "swiftget-preview-rules": {
+      // listening to a sound before it is downloaded: the sound's own site gets the same
+      // Referer / Origin the page sends (many sites hand a file out only to its own page)
+      previewRules(String(msg.url || ""), String(msg.referrer || ""))
+        .then(() => sendResponse({ ok: true }))
+        .catch((e) => sendResponse({ ok: false, error: String((e && e.message) || e) }));
+      return true;
+    }
+    case "swiftget-forget-video": {
+      // its X was pressed: what was found for this video is looked up again next time
+      for (const k of [msg.link, msg.page]) {
+        if (!k) continue;
+        askCache.delete(k);
+        askCache.delete(videoPage(k));
+      }
+      if (sender.tab) {
+        const tabId = sender.tab.id;
+        const url = sender.tab.url || "";
+        const mine = msg.link && videoPage(msg.link) === videoPage(url);
+        if (mine || !msg.link) {
+          resolving.delete(tabId);
+          chrome.storage.session
+            .remove([`yt_${tabId}`, `res_${tabId}`])
+            .then(() => {
+              if (isYoutube(url) && videoIdOf(url)) resolveYoutube(tabId, url);
+              pushToTab(tabId);
+            })
+            .catch(() => {});
+        }
+      }
+      sendResponse({ ok: true });
+      return false;
+    }
+    case "swiftget-hover-meta": {
+      if (!sender.tab || !enabledNow) return false;
+      if (msg.hover) lastHoverAt.set(sender.tab.id, Date.now());
+      const keys = Array.isArray(msg.keys) ? msg.keys.map((k) => String(k).toLowerCase()).slice(0, 12) : [];
+      const entry = {
+        id: String(msg.id || ""),
+        t: Number(msg.t) || Date.now(),
+        title: String(msg.title || ""),
+        thumb: String(msg.thumb || ""),
+        href: String(msg.href || ""),
+        keys,
+        scan: !!msg.scan,
+        hover: !!msg.hover,
+        frames: [],
+      };
+      changeMetas(sender.tab.id, (list) => {
+        const same =
+          (entry.id && list.find((x) => x.id === entry.id)) ||
+          (keys.length && list.find((x) => x.keys && x.keys.some((k) => keys.includes(k)))) ||
+          (entry.href && list.find((x) => x.href === entry.href));
+        if (same) {
+          if (entry.title) same.title = entry.title;
+          if (entry.thumb && (!same.thumb || /^data:/i.test(same.thumb))) same.thumb = entry.thumb;
+          if (entry.href) same.href = entry.href;
+          if (keys.length) same.keys = [...new Set([...(same.keys || []), ...keys])].slice(0, 16);
+          if (!msg.refresh && !msg.scan) same.t = entry.t;
+          if (!msg.scan) same.scan = false;
+          if (entry.hover) same.hover = true; // the mouse came to it (or it is the page's own player)
+          return;
+        }
+        list.push(entry);
+        while (list.length > 50) list.shift();
+      });
+      return false;
+    }
+    case "swiftget-json-metas": {
+      if (!sender.tab || !enabledNow || !Array.isArray(msg.list)) return false;
+      changeMetas(sender.tab.id, (list) => {
+        for (const item of msg.list.slice(0, 60)) {
+          if (!item || typeof item !== "object") continue;
+          const keys = Array.isArray(item.keys) ? item.keys.map((k) => String(k).toLowerCase()).slice(0, 12) : [];
+          const title = String(item.title || "").trim().slice(0, 160);
+          const thumb = String(item.thumb || "").trim();
+          if (!keys.length || (!title && !thumb)) continue;
+          const same = list.find((x) => x.keys && x.keys.some((k) => keys.includes(k)));
+          if (same) {
+            if (!same.title && title) same.title = title;
+            if (!same.thumb && thumb) same.thumb = thumb;
+            same.keys = [...new Set([...(same.keys || []), ...keys])].slice(0, 16);
+          } else {
+            list.push({ id: `jm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, t: Date.now(), title, thumb, href: "", keys, frames: [] });
+          }
+        }
+        while (list.length > 60) list.shift();
+      });
+      return false;
+    }
+    case "swiftget-hover-frames": {
+      // a few pictures taken from the video while it plays (any site): the small picture and its preview
+      if (!sender.tab || !enabledNow) return false;
+      changeMetas(sender.tab.id, (list) => {
+        const m = list.find((x) => x.id === String(msg.id || ""));
+        if (!m) return;
+        m.frames = (Array.isArray(msg.frames) ? msg.frames : []).filter((f) => typeof f === "string" && f.length < 30000).slice(0, 3);
+        if ((!m.thumb || /^https?:/.test(m.thumb) === false) && m.frames[0]) m.thumb = m.frames[0];
+      });
+      return false;
+    }
+    case "swiftget-save-pic": {
+      const tabId = Number(msg.tabId || (sender.tab && sender.tab.id));
+      if (!tabId || !enabledNow) return false;
+      const frames = (Array.isArray(msg.frames) ? msg.frames : []).filter((f) => typeof f === "string" && f.length < 40000).slice(0, 3);
+      const thumb = typeof msg.thumb === "string" && msg.thumb.length < 40000 ? msg.thumb : frames[0] || "";
+      const keys = tokensOfUrl(msg.url || msg.family || "");
+      const id = String(msg.metaId || `sp-${msg.family || Date.now()}`);
+      changeMetas(tabId, (list) => {
+        let m = list.find((x) => x.id === id || (keys.length && x.keys && x.keys.some((k) => keys.includes(k))));
+        if (!m) {
+          m = { id, t: Date.now(), title: String(msg.name || ""), thumb, href: "", keys, frames };
+          list.push(m);
+          while (list.length > 60) list.shift();
+        } else {
+          if (thumb && !m.thumb) m.thumb = thumb;
+          if (frames.length && (!m.frames || !m.frames.length)) m.frames = frames;
+        }
+      });
+      return false;
+    }
+    case "swiftget-stream-seen": {
+      // a stream the page asked for (told by the page itself: a worker's request is not in the browser's list)
+      const u = String(msg.url || "");
+      if (!sender.tab || !/^https?:/i.test(u) || isTelegramStream(u)) return false;
+      let meta = null;
+      if (msg.meta && typeof msg.meta === "object" && (msg.meta.title || msg.meta.thumb)) {
+        const id = `sm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const keys = [...new Set([...(Array.isArray(msg.meta.keys) ? msg.meta.keys : []), ...tokensOfUrl(u)])].slice(0, 12);
+        meta = { id, t: Date.now(), title: String(msg.meta.title || ""), thumb: String(msg.meta.thumb || ""), href: String(msg.meta.href || ""), keys, frames: [] };
+        changeMetas(sender.tab.id, (list) => {
+          const same = keys.length && list.find((x) => x.keys && x.keys.some((k) => keys.includes(k)));
+          if (same) {
+            if (!same.title && meta.title) same.title = meta.title;
+            if (!same.thumb && meta.thumb) same.thumb = meta.thumb;
+            meta.id = same.id;
+          } else {
+            list.push(meta);
+            while (list.length > 50) list.shift();
+          }
+        });
+      }
+      addMedia(
+        sender.tab.id,
+        /\.mpd(\?|#|$)/i.test(u)
+          ? { url: u, type: "DASH stream", size: 0, ext: "mp4", dash: true, ...(meta ? { meta } : {}) }
+          : { url: u, type: "HLS stream", size: 0, ext: "ts", ...(meta ? { meta } : {}) }
+      ).catch(() => {});
+      return false;
+    }
+    case "swiftget-direct-media": {
+      const u = String(msg.url || "");
+      if (!sender.tab || !/^https?:/i.test(u) || isTelegramStream(u) || /googlevideo\.com/i.test(u)) return false;
+      const extMatch = /\.([a-z0-9]{2,4})(\?|#|$)/i.exec(u);
+      const ext = extMatch ? extMatch[1].toLowerCase() : "mp4";
+      const isAud = /^(mp3|wav|m4a|ogg|aac|flac)$/i.test(ext);
+      let meta = null;
+      if (msg.meta && typeof msg.meta === "object" && (msg.meta.title || msg.meta.thumb)) {
+        const id = `dm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const keys = [...new Set([...(Array.isArray(msg.meta.keys) ? msg.meta.keys : []), ...tokensOfUrl(u)])].slice(0, 12);
+        meta = { id, t: Date.now(), title: String(msg.meta.title || ""), thumb: String(msg.meta.thumb || ""), href: String(msg.meta.href || ""), keys, hover: !!msg.meta.hover, frames: [] };
+        changeMetas(sender.tab.id, (list) => {
+          const same = keys.length && list.find((x) => x.keys && x.keys.some((k) => keys.includes(k)));
+          if (same) {
+            if (!same.title && meta.title) same.title = meta.title;
+            if (!same.thumb && meta.thumb) same.thumb = meta.thumb;
+            if (meta.hover) same.hover = true;
+            meta.id = same.id;
+          } else {
+            list.push(meta);
+            while (list.length > 50) list.shift();
+          }
+        });
+      }
+      addMedia(sender.tab.id, {
+        url: u,
+        type: isAud ? `audio/${ext === "mp3" ? "mpeg" : ext}` : `video/${ext}`,
+        size: 0,
+        ext,
+        ...(meta ? { meta } : {}),
+      }).catch(() => {});
+      return false;
+    }
     case "swiftget-media-request":
       if (!sender.tab) return false;
-      if (sender.tab.url && videoIdOf(sender.tab.url)) resolveYoutube(sender.tab.id, sender.tab.url);
-      itemsForTab(sender.tab.id).then(sendResponse);
+      if (sender.tab.url && videoIdOf(sender.tab.url)) resolveYoutube(sender.tab.id, sender.tab.url).catch(() => {});
+      itemsForTab(sender.tab.id).then(sendResponse).catch(() => sendResponse([]));
       return true;
     case "swiftget-video-seen":
       // the page shows a video: find its qualities
       if (!sender.tab) return false;
       getOpts().then((o) => {
         if (!o.enabled) return;
-        if (isYoutube(sender.tab.url)) resolveYoutube(sender.tab.id, sender.tab.url);
+        if (isYoutube(sender.tab.url)) resolveYoutube(sender.tab.id, sender.tab.url).catch(() => {});
         // a Facebook feed: its address is no video (the video's own post
         // link is looked up when its button is clicked)
-        else if (!msg.feed) resolvePage(sender.tab.id, msg.page || sender.tab.url, !!msg.frame);
-      });
+        else if (!msg.feed) resolvePage(sender.tab.id, msg.page || sender.tab.url, !!msg.frame).catch(() => {});
+      }).catch(() => {});
       return false;
     case "swiftget-resolve-video":
       // one of several videos on the page: its own file, or its own link
-      resolveOneVideo(msg, sender.tab).then(sendResponse);
+      resolveOneVideo(msg, sender.tab).then(sendResponse).catch((e) => sendResponse({ error: String((e && e.message) || e) }));
       return true;
     case "swiftget-link-rules":
       // what a click on a file link in the page should do (decided in the
@@ -1933,7 +2597,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           skipKey: cfg.skipKey || "none",
           forceKey: cfg.forceKey || "none",
         });
-      });
+      }).catch(() => sendResponse(null));
       return true;
     case "swiftget-link":
       // a file link clicked in a page: straight to the app
@@ -1958,6 +2622,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return reply(sendPlaylist(msg.url), sendResponse);
     case "swiftget-status":
       (async () => {
+        if (!enabledNow) return sendResponse({ ok: false, state: "off" });
         const ok = await appAlive();
         if (!ok) return sendResponse({ ok: false, state: "down" });
         // the program runs: is the add-in connected to it (its key)?
@@ -1972,7 +2637,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       })();
       return true;
     case "swiftget-reconnect":
-      reconnect().then((ok) => sendResponse({ ok }));
+      reconnect().then((ok) => sendResponse({ ok })).catch(() => sendResponse({ ok: false }));
       return true;
     case "swiftget-keys":
       lastKeys = { alt: !!msg.alt, ctrl: !!msg.ctrl, shift: !!msg.shift, at: Date.now() };
@@ -1981,7 +2646,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       Promise.all([getConfig(), getOpts()]).then(([cfg, o]) => {
         const panel = (cfg && cfg.panel) || { enabled: true, skipSites: [] };
         sendResponse(o.enabled ? panel : { ...panel, enabled: false });
-      });
+      }).catch(() => sendResponse({ enabled: true, skipSites: [] }));
       return true;
     default:
       return false;

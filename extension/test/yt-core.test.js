@@ -28,9 +28,9 @@ const streams = {};
 for (const s of [
   url(137, "video/mp4", 150e6, "212.3"),
   url(136, "video/mp4", 70e6, "212.3"),
-  url(266, "video/mp4", 400e6, "212.3"), // 4K (must be filtered out)
-  url(399, "video/mp4", 110e6, "212.3"), // AV1 1080p (must be filtered out)
-  url(248, "video/webm", 120e6, "212.3"), // WEBM (must be filtered out)
+  url(266, "video/mp4", 400e6, "212.3"), // 4K (filtered out)
+  url(399, "video/mp4", 110e6, "212.3"), // AV1 1080p (filtered out)
+  url(248, "video/webm", 120e6, "212.3"), // WEBM (filtered out)
   url(140, "audio/mp4", 3.4e6, "212.3"),
   url(251, "audio/webm", 3.6e6, "212.3"),
   url(137, "video/mp4", 9e6, "15.0"), // ad

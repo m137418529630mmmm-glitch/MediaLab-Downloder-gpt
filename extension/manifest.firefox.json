@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "MediaLab Downloader",
-  "version": "1.2.7",
+  "version": "1.2.8",
   "description": "MediaLab Downloader extension.",
   "permissions": [
     "downloads",
@@ -10,7 +10,10 @@
     "storage",
     "webRequest",
     "webRequestBlocking",
-    "tabs"
+    "tabs",
+    "declarativeNetRequest",
+    "clipboardRead",
+    "scripting"
   ],
   "host_permissions": [
     "<all_urls>"
@@ -72,7 +75,7 @@
   "browser_specific_settings": {
     "gecko": {
       "id": "medialab-downloader@medialab.local",
-      "strict_min_version": "115.0",
+      "strict_min_version": "140.0",
       "update_url": "https://github.com/m137418529630mmmm-glitch/MediaLab-Downloder-gpt/releases/latest/download/firefox-updates.json",
       "data_collection_permissions": {
         "required": [

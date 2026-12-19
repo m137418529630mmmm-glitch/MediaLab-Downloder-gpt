@@ -49,7 +49,7 @@ const fetch = async (url, opts = {}) => {
   }
   return { ok: true, status: 200 };
 };
-const ctx = { chrome, fetch, AbortController, TextEncoder, TextDecoder, URLSearchParams, btoa, crypto: globalThis.crypto, setTimeout, clearTimeout, navigator: { userAgent: "TestUA" }, console, URL,
+const ctx = { chrome, fetch, AbortController, TextEncoder, TextDecoder, URLSearchParams, btoa, crypto: globalThis.crypto || require("crypto").webcrypto, setTimeout, clearTimeout, navigator: { userAgent: "TestUA" }, console, URL,
   importScripts: (...f) => f.forEach((x) => vm.runInContext(fs.readFileSync(path.join(dir, x), "utf8"), ctx)) };
 vm.createContext(ctx);
 vm.runInContext(fs.readFileSync(path.join(dir, "background.js"), "utf8"), ctx);
@@ -258,5 +258,11 @@ const tick = () => new Promise((r) => setTimeout(r, 20));
     assert(res.items && res.items.length === 3, "the streams instead of an error: " + JSON.stringify(res));
     console.log("HLS qualities:", labels.join(" | "));
   }
-  console.log("background simulation: all checks passed");
+  // every Download button of the add-in goes to the program: the browser's own downloader is never used by it
+{
+  const src = require("fs").readFileSync(require("path").join(__dirname, "..", "background.js"), "utf8");
+  if (/chrome\.downloads\.download\s*\(/.test(src)) throw new Error("the add-in must never use the browser's downloader");
+  console.log("no use of the browser's downloader (never use the browser's downloader): ok");
+}
+console.log("background simulation: all checks passed");
 })().catch((e) => { console.error(e); process.exit(1); });
