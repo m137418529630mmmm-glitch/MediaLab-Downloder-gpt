@@ -36,8 +36,8 @@ async function init() {
 
   const look = document.getElementById("look");
   const lookList = customSelect(look);
-  chrome.storage.local.get({ bubbleStyle: "compact" }, (o) => {
-    look.value = o.bubbleStyle || "compact";
+  chrome.storage.local.get({ bubbleStyle: "blue" }, (o) => {
+    look.value = o.bubbleStyle || "blue";
     lookList.render();
   });
   look.addEventListener("change", () => chrome.storage.local.set({ bubbleStyle: look.value }));

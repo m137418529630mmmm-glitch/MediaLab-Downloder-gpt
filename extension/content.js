@@ -787,7 +787,7 @@
   const OLD_SIZES = { small: 0.85, normal: 1, large: 1.25 };
   // its look: the add-in's menu > "Button style"
   const STYLES = ["compact", "blue", "dark", "light", "green", "icon"];
-  let look = "compact";
+  let look = "blue";
   const applyLook = () => {
     for (const b of bubbles.values()) {
       const w = b.root.querySelector(".wrap");
@@ -829,16 +829,16 @@
         bubbles.forEach((b) => placeOne(b));
       }
     });
-    chrome.storage.local.get({ bubbleScale: null, bubbleSize: "normal", bubbleStyle: "compact", bubbleOpacity: 0.9 }, (o) => {
+    chrome.storage.local.get({ bubbleScale: null, bubbleSize: "normal", bubbleStyle: "blue", bubbleOpacity: 0.9 }, (o) => {
       zoom = clampZoom(o && o.bubbleScale != null ? o.bubbleScale : OLD_SIZES[o && o.bubbleSize]);
       solid = clampSolid(o && o.bubbleOpacity);
-      look = STYLES.includes(o && o.bubbleStyle) ? o.bubbleStyle : "compact";
+      look = STYLES.includes(o && o.bubbleStyle) ? o.bubbleStyle : "blue";
       applyZoom();
       applyLook();
     });
     chrome.storage.onChanged.addListener((ch) => {
       if (ch.bubbleStyle) {
-        look = STYLES.includes(ch.bubbleStyle.newValue) ? ch.bubbleStyle.newValue : "compact";
+        look = STYLES.includes(ch.bubbleStyle.newValue) ? ch.bubbleStyle.newValue : "blue";
         applyLook();
         return;
       }
@@ -1056,7 +1056,6 @@
             el("span", { id: "label", text: "Download this video" }),
             el("span", { class: "caret", text: "▼" })
           ),
-          el("span", { class: "side", id: "help", title: "Help", text: "?", tabindex: "0", role: "button", "aria-label": "Help" }),
           el("span", { class: "side", id: "close", title: "Hide", text: "✕", tabindex: "0", role: "button", "aria-label": "Hide" })
         ),
         list
@@ -1122,11 +1121,6 @@
         }
       });
     };
-    press("help", () => {
-      b.help = !b.help;
-      b.open = true;
-      renderOne(b);
-    });
     press("close", () => hideNow(b));
     // the keyboard: Enter / Space opens it like a click
     grab.addEventListener("keydown", (e) => {
