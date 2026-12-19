@@ -346,10 +346,15 @@ fn add(ui: &Ui, i: usize) {
         return;
     };
     let path = dir.display().to_string();
-    if let Ok(mut c) = arboard::Clipboard::new() {
-        let _ = c.set_text(path.clone());
-    }
-    launch(&exe, b.extensions_page);
+    let path_bg = path.clone();
+    let exe_bg = exe.clone();
+    let page_bg = b.extensions_page;
+    std::thread::spawn(move || {
+        if let Ok(mut c) = arboard::Clipboard::new() {
+            let _ = c.set_text(path_bg);
+        }
+        launch(&exe_bg, page_bg);
+    });
     d.set_folder(path.clone().into());
     let steps = if b.firefox {
         t("Firefox opened its add-ons debugging page.\n1. Click \"Load Temporary Add-on…\".\n2. Paste the folder path (Ctrl+V, it is already copied) and open the file \"manifest.json\" in it.\n\nFirefox removes add-ons loaded this way when it closes. To keep it for good the extension must be signed by Mozilla (free) – ask for the signed version.")
@@ -392,14 +397,22 @@ pub(crate) fn wire(ui: &Ui) {
             }
         });
     }
-    d.on_test_link(|| crate::message(&link_report()));
+    d.on_test_link(|| {
+        std::thread::spawn(|| {
+            let text = link_report();
+            let _ = slint::invoke_from_event_loop(move || crate::message(&text));
+        });
+    });
     {
         d.on_repair(move || {
-            let ok = repair_extension();
-            crate::message(&if ok {
-                t("The add-in's files were put back. It starts again by itself within a minute (or click Reload on it in the browser's extensions page).")
-            } else {
-                t("Some files of the add-in could not be written. Close the browser and click \"Repair the add-in\" again.")
+            std::thread::spawn(|| {
+                let ok = repair_extension();
+                let text = if ok {
+                    t("The add-in's files were put back. It starts again by itself within a minute (or click Reload on it in the browser's extensions page).")
+                } else {
+                    t("Some files of the add-in could not be written. Close the browser and click \"Repair the add-in\" again.")
+                };
+                let _ = slint::invoke_from_event_loop(move || crate::message(&text));
             });
         });
     }
