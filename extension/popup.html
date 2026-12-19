@@ -17,8 +17,8 @@
   .media { background: #fff; border-radius: 8px; margin: 8px 0; padding: 10px 12px; display: flex; gap: 8px; align-items: center; }
   .media div { flex: 1; min-width: 0; }
   .media small { display: block; color: #6b7686; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  button { background: #D85631; color: #fff; border: 0; border-radius: 6px; padding: 5px 10px; cursor: pointer; font: inherit; }
-  button:hover { background: #B94423; }
+  button { background: #DE3831; color: #fff; border: 0; border-radius: 6px; padding: 5px 10px; cursor: pointer; font: inherit; }
+  button:hover { background: #C82B24; }
   .empty { color: #6b7686; }
   .switch { display: flex; align-items: center; gap: 10px; padding: 10px 16px; background: #fff; border-bottom: 1px solid #e6eaf0; font-size: 13px; }
   .switch b { font-weight: 600; }
@@ -29,21 +29,21 @@
   .switch .knob::before { content: ""; position: absolute; left: 3px; top: 3px; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: transform .15s; }
   .switch input:checked + .knob { background: #1a9e5a; }
   .switch input:checked + .knob::before { transform: translateX(18px); }
-  .switch input:focus-visible + .knob { outline: 2px solid #D85631; outline-offset: 2px; }
+  .switch input:focus-visible + .knob { outline: 2px solid #DE3831; outline-offset: 2px; }
   body.off section, body.off .size { opacity: .45; pointer-events: none; }
   .size { display: flex; align-items: center; gap: 8px; padding: 8px 16px; background: #fff; border-bottom: 1px solid #e6eaf0; font-size: 13px; color: #6b7686; }
-  .size input[type=range] { flex: 1; accent-color: #D85631; }
+  .size input[type=range] { flex: 1; accent-color: #DE3831; }
   .size select { margin-left: auto; padding: 2px 6px; border: 1px solid #d5dbe4; border-radius: 6px; font: inherit; }
   .size output { min-width: 40px; text-align: right; color: #1f2733; font-variant-numeric: tabular-nums; }
-  .size .reset { background: none; color: #D85631; padding: 0 2px; font-size: 12px; }
+  .size .reset { background: none; color: #DE3831; padding: 0 2px; font-size: 12px; }
   .size .reset:hover { background: none; text-decoration: underline; }
   .check { display: flex; align-items: center; gap: 8px; padding: 8px 16px; background: #fff; border-bottom: 1px solid #e6eaf0; font-size: 13px; color: #6b7686; cursor: pointer; }
-  .check input { accent-color: #D85631; margin: 0; }
+  .check input { accent-color: #DE3831; margin: 0; }
   body.off .check { opacity: .45; pointer-events: none; }
-  .media .all { background: #FDEBE6; color: #D85631; }
-  .media .all:hover { background: #F9D9D0; }
+  .media .all { background: #FEF2F2; color: #DE3831; }
+  .media .all:hover { background: #FECACA; }
   .open { margin-top: 8px; }
-  .act { margin-top: 8px; display: block; width: 100%; padding: 6px 10px; border: 1px solid #D85631; background: #D85631; color: #fff; border-radius: 6px; font: inherit; cursor: pointer; }
+  .act { margin-top: 8px; display: block; width: 100%; padding: 6px 10px; border: 1px solid #DE3831; background: #DE3831; color: #fff; border-radius: 6px; font: inherit; cursor: pointer; }
   .act:disabled { opacity: .7; }
   .left { margin: 0; padding: 8px 16px; background: #fff8e6; border-bottom: 1px solid #f0e2b8; font-size: 12.5px; color: #6b5a1e; }
   .left[hidden] { display: none; }
@@ -76,8 +76,8 @@
   <div class="size">
     <span>Button style</span>
     <select id="look" aria-label="Button style">
-      <option value="compact">Small (arrow + ✕)</option>
-      <option value="blue">Blue</option>
+      <option value="compact">MediaLab (Default)</option>
+      <option value="blue">MediaLab Large</option>
       <option value="dark">Dark</option>
       <option value="light">Light</option>
       <option value="green">Green</option>

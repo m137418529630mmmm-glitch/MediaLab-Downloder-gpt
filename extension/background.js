@@ -1535,6 +1535,11 @@ async function addYoutubeStream(tabId, stream) {
   if (stream.sabr) {
     if (state.sabr) return;
     state.sabr = true;
+    await chrome.storage.session.set({ [key]: state });
+    pushToTab(tabId);
+    // Automatically resolve SABR videos via the desktop app (yt-dlp.exe)
+    if (tab && tab.url && isYoutube(tab.url)) resolveYoutube(tabId, tab.url).catch(() => {});
+    return;
   } else {
     const sk = `${stream.itag}_${stream.dur}${stream.lang ? "_" + stream.lang : ""}`;
     // keep the newest URL of each stream (the old one may expire)
