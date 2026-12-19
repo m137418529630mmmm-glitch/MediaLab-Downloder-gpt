@@ -461,7 +461,7 @@ fn add(ui: &Ui, i: usize) {
             match result {
                 Some(path) => {
                     d.set_folder(path.into());
-                    d.set_steps(tf("{} opened its extensions page.\n1. Turn on Developer mode.\n2. Click Load unpacked.\n3. Select the folder shown below.", &[b.name]).into());
+                    d.set_steps(tf("{} opened its extensions page.\n1. Turn on Developer mode.\n2. Click Load unpacked.\n3. Select the folder shown below.", &[&b.name]).into());
                 }
                 None => d.set_steps(t("The extension folder was not found next to MediaLabDownloader.exe. Install MediaLab Downloader again.").into()),
             }
