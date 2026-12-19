@@ -33,17 +33,25 @@ $asset = $release.assets | Where-Object name -eq 'yt-dlp.exe' | Select-Object -F
 $folder = $release.assets | Where-Object name -eq 'yt-dlp_win.zip' | Select-Object -First 1
 $sums = $release.assets | Where-Object name -eq 'SHA2-256SUMS' | Select-Object -First 1
 if (-not $asset -or -not $sums) { throw 'yt-dlp.exe or its published checksums unavailable' }
-$sumText = Retry { (Invoke-WebRequest $sums.browser_download_url -UseBasicParsing -TimeoutSec 60).Content } 'yt-dlp checksums'
-if ($sumText -is [byte[]]) { $sumText = [Text.Encoding]::UTF8.GetString($sumText) }
-function Sum-For([string]$Name) {
-    $m = [regex]::Match($sumText, '(?m)^([0-9a-fA-F]{64})\s+\*?' + [regex]::Escape($Name) + '\s*$')
-    if (-not $m.Success) { throw "Missing published checksum for $Name" }
-    return $m.Groups[1].Value.ToLowerInvariant()
+$sumsFile = Join-Path $Cache 'yt-dlp-SHA2-256SUMS.txt'
+Retry { Invoke-WebRequest -Uri $sums.browser_download_url -OutFile $sumsFile -UseBasicParsing -TimeoutSec 60 } 'yt-dlp checksums'
+$sumLines = Get-Content -LiteralPath $sumsFile -Encoding UTF8
+function Sum-For([string]$Name, $AssetObj = $null) {
+    $pat = '^\s*([0-9a-fA-F]{64})\s+\*?(?:\./)?' + [regex]::Escape($Name) + '\s*$'
+    foreach ($line in $sumLines) {
+        $clean = $line.Trim().TrimStart([char]0xFEFF)
+        $m = [regex]::Match($clean, $pat, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        if ($m.Success) { return $m.Groups[1].Value.ToLowerInvariant() }
+    }
+    if ($AssetObj -and $AssetObj.digest -and ($AssetObj.digest -match '^sha256:([0-9a-fA-F]{64})$')) {
+        return $Matches[1].ToLowerInvariant()
+    }
+    throw "Missing published checksum for $Name"
 }
-Fetch-Verified $asset.browser_download_url 'yt-dlp.exe' (Sum-For 'yt-dlp.exe')
+Fetch-Verified $asset.browser_download_url 'yt-dlp.exe' (Sum-For 'yt-dlp.exe' $asset)
 # Folder build starts immediately without PyInstaller extracting on every request.
 if ($folder) {
-    $hash = Sum-For 'yt-dlp_win.zip'
+    $hash = Sum-For 'yt-dlp_win.zip' $folder
     Fetch-Verified $folder.browser_download_url 'yt-dlp_win.zip' $hash -CacheOnly
     $root = Join-Path $Destination 'yt-dlp-dir'
     $version = $hash.Substring(0,16)
