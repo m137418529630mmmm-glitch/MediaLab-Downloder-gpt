@@ -105,13 +105,116 @@ fn detect() -> Vec<Browser> {
 /// missing or was changed (an antivirus, a half-finished copy...), the
 /// browser says "files missing or unreadable" and won't load it, so the
 /// folder is put back in order from this copy first.
-include!(concat!(env!("OUT_DIR"), "/extension_files.rs"));
+const EXTENSION_FILES: &[(&str, &[u8])] = &[
+    ("_locales/ar/messages.json", include_bytes!("../../../extension/_locales/ar/messages.json")),
+    ("_locales/bg/messages.json", include_bytes!("../../../extension/_locales/bg/messages.json")),
+    ("_locales/ca/messages.json", include_bytes!("../../../extension/_locales/ca/messages.json")),
+    ("_locales/co/messages.json", include_bytes!("../../../extension/_locales/co/messages.json")),
+    ("_locales/cs/messages.json", include_bytes!("../../../extension/_locales/cs/messages.json")),
+    ("_locales/da/messages.json", include_bytes!("../../../extension/_locales/da/messages.json")),
+    ("_locales/de/messages.json", include_bytes!("../../../extension/_locales/de/messages.json")),
+    ("_locales/dsb/messages.json", include_bytes!("../../../extension/_locales/dsb/messages.json")),
+    ("_locales/el/messages.json", include_bytes!("../../../extension/_locales/el/messages.json")),
+    ("_locales/en/messages.json", include_bytes!("../../../extension/_locales/en/messages.json")),
+    ("_locales/es/messages.json", include_bytes!("../../../extension/_locales/es/messages.json")),
+    ("_locales/fa/messages.json", include_bytes!("../../../extension/_locales/fa/messages.json")),
+    ("_locales/fr/messages.json", include_bytes!("../../../extension/_locales/fr/messages.json")),
+    ("_locales/hi/messages.json", include_bytes!("../../../extension/_locales/hi/messages.json")),
+    ("_locales/hsb/messages.json", include_bytes!("../../../extension/_locales/hsb/messages.json")),
+    ("_locales/hu/messages.json", include_bytes!("../../../extension/_locales/hu/messages.json")),
+    ("_locales/id/messages.json", include_bytes!("../../../extension/_locales/id/messages.json")),
+    ("_locales/is/messages.json", include_bytes!("../../../extension/_locales/is/messages.json")),
+    ("_locales/it/messages.json", include_bytes!("../../../extension/_locales/it/messages.json")),
+    ("_locales/ja/messages.json", include_bytes!("../../../extension/_locales/ja/messages.json")),
+    ("_locales/ko/messages.json", include_bytes!("../../../extension/_locales/ko/messages.json")),
+    ("_locales/nb/messages.json", include_bytes!("../../../extension/_locales/nb/messages.json")),
+    ("_locales/nl/messages.json", include_bytes!("../../../extension/_locales/nl/messages.json")),
+    ("_locales/pl/messages.json", include_bytes!("../../../extension/_locales/pl/messages.json")),
+    ("_locales/pt_BR/messages.json", include_bytes!("../../../extension/_locales/pt_BR/messages.json")),
+    ("_locales/ro/messages.json", include_bytes!("../../../extension/_locales/ro/messages.json")),
+    ("_locales/ru/messages.json", include_bytes!("../../../extension/_locales/ru/messages.json")),
+    ("_locales/sk/messages.json", include_bytes!("../../../extension/_locales/sk/messages.json")),
+    ("_locales/sl/messages.json", include_bytes!("../../../extension/_locales/sl/messages.json")),
+    ("_locales/sv/messages.json", include_bytes!("../../../extension/_locales/sv/messages.json")),
+    ("_locales/tr/messages.json", include_bytes!("../../../extension/_locales/tr/messages.json")),
+    ("_locales/uk/messages.json", include_bytes!("../../../extension/_locales/uk/messages.json")),
+    ("_locales/zh_CN/messages.json", include_bytes!("../../../extension/_locales/zh_CN/messages.json")),
+    ("_locales/zh_TW/messages.json", include_bytes!("../../../extension/_locales/zh_TW/messages.json")),
+    ("background-module.mjs", include_bytes!("../../../extension/background-module.mjs")),
+    ("background.js", include_bytes!("../../../extension/background.js")),
+    ("bitmaps/empty-thumbnail.png", include_bytes!("../../../extension/bitmaps/empty-thumbnail.png")),
+    ("bitmaps/logo-128-color.png", include_bytes!("../../../extension/bitmaps/logo-128-color.png")),
+    ("bitmaps/logo-128-grey.png", include_bytes!("../../../extension/bitmaps/logo-128-grey.png")),
+    ("bitmaps/logo-128-nooutline.png", include_bytes!("../../../extension/bitmaps/logo-128-nooutline.png")),
+    ("bitmaps/medialab-logo-dark.png", include_bytes!("../../../extension/bitmaps/medialab-logo-dark.png")),
+    ("bitmaps/medialab-logo.png", include_bytes!("../../../extension/bitmaps/medialab-logo.png")),
+    ("content/details.html", include_bytes!("../../../extension/content/details.html")),
+    ("content/details.js", include_bytes!("../../../extension/content/details.js")),
+    ("content/global_persistent.js", include_bytes!("../../../extension/content/global_persistent.js")),
+    ("content/history.html", include_bytes!("../../../extension/content/history.html")),
+    ("content/history.js", include_bytes!("../../../extension/content/history.js")),
+    ("content/medialab_ui.js", include_bytes!("../../../extension/content/medialab_ui.js")),
+    ("content/panel.js", include_bytes!("../../../extension/content/panel.js")),
+    ("content/popup.html", include_bytes!("../../../extension/content/popup.html")),
+    ("content/register_components.js", include_bytes!("../../../extension/content/register_components.js")),
+    ("content/sidebar.html", include_bytes!("../../../extension/content/sidebar.html")),
+    ("content/smartnaming.html", include_bytes!("../../../extension/content/smartnaming.html")),
+    ("content/smartnaming.js", include_bytes!("../../../extension/content/smartnaming.js")),
+    ("content.js", include_bytes!("../../../extension/content.js")),
+    ("download_worker/libav-6.5.7.1-h264-aac-mp3.wasm.mjs", include_bytes!("../../../extension/download_worker/libav-6.5.7.1-h264-aac-mp3.wasm.mjs")),
+    ("download_worker/libav-6.5.7.1-h264-aac-mp3.wasm.wasm", include_bytes!("../../../extension/download_worker/libav-6.5.7.1-h264-aac-mp3.wasm.wasm")),
+    ("download_worker/main.js", include_bytes!("../../../extension/download_worker/main.js")),
+    ("early.js", include_bytes!("../../../extension/early.js")),
+    ("factory/factory.html", include_bytes!("../../../extension/factory/factory.html")),
+    ("factory/factory.js", include_bytes!("../../../extension/factory/factory.js")),
+    ("hook.js", include_bytes!("../../../extension/hook.js")),
+    ("icons/icon128.png", include_bytes!("../../../extension/icons/icon128.png")),
+    ("icons/icon16.png", include_bytes!("../../../extension/icons/icon16.png")),
+    ("icons/icon32.png", include_bytes!("../../../extension/icons/icon32.png")),
+    ("icons/icon48.png", include_bytes!("../../../extension/icons/icon48.png")),
+    ("injected/activate.js", include_bytes!("../../../extension/injected/activate.js")),
+    ("injected/bilibili.js", include_bytes!("../../../extension/injected/bilibili.js")),
+    ("injected/bilibili_untrusted.js", include_bytes!("../../../extension/injected/bilibili_untrusted.js")),
+    ("injected/canva.js", include_bytes!("../../../extension/injected/canva.js")),
+    ("injected/chaturbate.js", include_bytes!("../../../extension/injected/chaturbate.js")),
+    ("injected/iq.js", include_bytes!("../../../extension/injected/iq.js")),
+    ("injected/iq_untrusted.js", include_bytes!("../../../extension/injected/iq_untrusted.js")),
+    ("injected/javrank.js", include_bytes!("../../../extension/injected/javrank.js")),
+    ("injected/javrank_untrusted.js", include_bytes!("../../../extension/injected/javrank_untrusted.js")),
+    ("injected/kick.js", include_bytes!("../../../extension/injected/kick.js")),
+    ("injected/meta.js", include_bytes!("../../../extension/injected/meta.js")),
+    ("injected/ok.js", include_bytes!("../../../extension/injected/ok.js")),
+    ("injected/osmosis.js", include_bytes!("../../../extension/injected/osmosis.js")),
+    ("injected/premium.js", include_bytes!("../../../extension/injected/premium.js")),
+    ("injected/sociofyme.js", include_bytes!("../../../extension/injected/sociofyme.js")),
+    ("injected/sociofyme_untrusted.js", include_bytes!("../../../extension/injected/sociofyme_untrusted.js")),
+    ("injected/supjav.js", include_bytes!("../../../extension/injected/supjav.js")),
+    ("injected/taiav.js", include_bytes!("../../../extension/injected/taiav.js")),
+    ("injected/twitcasting.js", include_bytes!("../../../extension/injected/twitcasting.js")),
+    ("injected/vimeo.js", include_bytes!("../../../extension/injected/vimeo.js")),
+    ("injected/vimeo_untrusted.js", include_bytes!("../../../extension/injected/vimeo_untrusted.js")),
+    ("injected/vk.js", include_bytes!("../../../extension/injected/vk.js")),
+    ("injected/xgplayer_crypto.js", include_bytes!("../../../extension/injected/xgplayer_crypto.js")),
+    ("injected/xgplayer_crypto_untrusted.js", include_bytes!("../../../extension/injected/xgplayer_crypto_untrusted.js")),
+    ("injected/youtube.js", include_bytes!("../../../extension/injected/youtube.js")),
+    ("injected/youtube_untrusted.js", include_bytes!("../../../extension/injected/youtube_untrusted.js")),
+    ("options.html", include_bytes!("../../../extension/options.html")),
+    ("options.js", include_bytes!("../../../extension/options.js")),
+    ("popup.html", include_bytes!("../../../extension/popup.html")),
+    ("popup.js", include_bytes!("../../../extension/popup.js")),
+    ("raw-bridge.js", include_bytes!("../../../extension/raw-bridge.js")),
+    ("service/emscripten-module.wasm", include_bytes!("../../../extension/service/emscripten-module.wasm")),
+    ("service/main.js", include_bytes!("../../../extension/service/main.js")),
+    ("yt-core.js", include_bytes!("../../../extension/yt-core.js")),
+];
 const MANIFEST: &[u8] = include_bytes!("../../../extension/manifest.json");
 const MANIFEST_FIREFOX: &[u8] = include_bytes!("../../../extension/manifest.firefox.json");
 
 /// Every file of the extension in `dir`, as it came with the program (only
 /// what differs is written). false = it could not be written there.
 pub(crate) fn put_extension(dir: &Path, firefox: bool) -> bool {
+    static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let manifest = if firefox { MANIFEST_FIREFOX } else { MANIFEST };
     // the program's secret key: an add-in loaded from this folder reads it
     // and shows it with every request (other programs don't get in)
@@ -167,7 +270,7 @@ pub(crate) fn repair_extension() -> bool {
                 if let Ok(rd) = std::fs::read_dir(&d) {
                     for e in rd.flatten() {
                         let n = e.file_name().to_string_lossy().to_string();
-                        let known = n == "icons" || n == "manifest.json" || n == "token.json" || EXTENSION_FILES.iter().any(|(f, _)| *f == n || f.split('/').next() == Some(n.as_str()));
+                        let known = n == "manifest.json" || n == "token.json" || EXTENSION_FILES.iter().any(|(f, _)| *f == n || f.split_once('/').is_some_and(|(top, _)| top == n));
                         if !known {
                             let p = e.path();
                             let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
@@ -178,6 +281,8 @@ pub(crate) fn repair_extension() -> bool {
             }
         }
     }
+    for firefox in [false, true] { ok &= extension_dir(firefox).is_some(); }
+    crate::nativehost::install(&swiftget_engine::default_data_dir());
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(1);
     crate::api::REPAIR.store(now, std::sync::atomic::Ordering::Relaxed);
     ok
@@ -296,7 +401,7 @@ pub(crate) fn open(ui: &Ui) {
     *ui.browser_list.borrow_mut() = list;
     d.set_browsers(ModelRc::new(VecModel::from(rows)));
     d.set_steps(SharedString::new());
-    d.set_folder(extension_dir(false).map(|p| p.display().to_string()).unwrap_or_default().into());
+    d.set_folder(extension_folders().first().map(|p| p.display().to_string()).unwrap_or_default().into());
     open_window!(d);
     d.window().set_minimized(false);
 }
@@ -308,6 +413,7 @@ fn launch(exe: &Path, url: &str) {
 fn add(ui: &Ui, i: usize) {
     let Some(d) = ui.browsers.upgrade() else { return };
     let Some(b) = ui.browser_list.borrow().get(i).cloned() else { return };
+    d.set_front(false);
     let Some(exe) = b.exe.clone() else {
         d.set_steps(tf("{} is not installed on this computer.", &[&b.name]).into());
         return;
@@ -341,22 +447,26 @@ fn add(ui: &Ui, i: usize) {
         });
         return;
     }
-    let Some(dir) = extension_dir(b.firefox) else {
-        d.set_steps(t("The extension folder was not found next to MediaLabDownloader.exe. Install MediaLab Downloader again.").into());
-        return;
-    };
-    let path = dir.display().to_string();
-    if let Ok(mut c) = arboard::Clipboard::new() {
-        let _ = c.set_text(path.clone());
-    }
-    launch(&exe, b.extensions_page);
-    d.set_folder(path.clone().into());
-    let steps = if b.firefox {
-        t("Firefox opened its add-ons debugging page.\n1. Click \"Load Temporary Add-on…\".\n2. Paste the folder path (Ctrl+V, it is already copied) and open the file \"manifest.json\" in it.\n\nFirefox removes add-ons loaded this way when it closes. To keep it for good the extension must be signed by Mozilla (free) – ask for the signed version.")
-    } else {
-        tf("{} opened its extensions page.\n1. Turn on \"Developer mode\" (a switch on that page).\n2. Click \"Load unpacked\".\n3. Paste the folder path (Ctrl+V – it is already copied) and click \"Select folder\".\n\nThat's all: the MediaLab Downloader icon appears next to the address bar. You do this only once.", &[&b.name])
-    };
-    d.set_steps(steps.into());
+    let w = d.as_weak();
+    d.set_steps(t("Preparing the browser extension…").into());
+    std::thread::spawn(move || {
+        let result = extension_dir(b.firefox).map(|dir| {
+            let path = dir.display().to_string();
+            if let Ok(mut c) = arboard::Clipboard::new() { let _ = c.set_text(path.clone()); }
+            launch(&exe, b.extensions_page);
+            path
+        });
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(d) = w.upgrade() else { return };
+            match result {
+                Some(path) => {
+                    d.set_folder(path.into());
+                    d.set_steps(tf("{} opened its extensions page.\n1. Turn on Developer mode.\n2. Click Load unpacked.\n3. Select the folder shown below.", &[b.name]).into());
+                }
+                None => d.set_steps(t("The extension folder was not found next to MediaLabDownloader.exe. Install MediaLab Downloader again.").into()),
+            }
+        });
+    });
 }
 
 thread_local! {
@@ -375,9 +485,10 @@ pub(crate) fn wire(ui: &Ui) {
         let w = d.as_weak();
         d.on_copy_folder(move || {
             if let Some(d) = w.upgrade() {
-                if let Ok(mut c) = arboard::Clipboard::new() {
-                    let _ = c.set_text(d.get_folder().to_string());
-                }
+                let folder = d.get_folder().to_string();
+                std::thread::spawn(move || {
+                    if let Ok(mut c) = arboard::Clipboard::new() { let _ = c.set_text(folder); }
+                });
             }
         });
     }
@@ -387,19 +498,44 @@ pub(crate) fn wire(ui: &Ui) {
             if let Some(d) = w.upgrade() {
                 let f = d.get_folder().to_string();
                 if !f.is_empty() {
-                    let _ = open::that_detached(f);
+                    std::thread::spawn(move || { let _ = open::that_detached(f); });
                 }
             }
         });
     }
-    d.on_test_link(|| crate::message(&link_report()));
     {
+        let w = d.as_weak();
+        d.on_test_link(move || {
+            let w = w.clone();
+            if let Some(d) = w.upgrade() { d.set_front(false); d.set_steps(t("Testing browser connection…").into()); }
+            std::thread::spawn(move || {
+                let text = link_report();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(d) = w.upgrade() { d.set_steps(text.into()); }
+                });
+            });
+        });
+    }
+    {
+        let w = d.as_weak();
+        let busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
         d.on_repair(move || {
-            let ok = repair_extension();
-            crate::message(&if ok {
-                t("The add-in's files were put back. It starts again by itself within a minute (or click Reload on it in the browser's extensions page).")
-            } else {
-                t("Some files of the add-in could not be written. Close the browser and click \"Repair the add-in\" again.")
+            use std::sync::atomic::Ordering;
+            if busy.swap(true, Ordering::AcqRel) { return; }
+            let w = w.clone();
+            let busy = busy.clone();
+            if let Some(d) = w.upgrade() { d.set_front(false); d.set_steps(t("Repairing browser extension…").into()); }
+            std::thread::spawn(move || {
+                let ok = repair_extension();
+                busy.store(false, Ordering::Release);
+                let text = if ok {
+                    t("The add-in's files were put back. It starts again by itself within a minute (or click Reload on it in the browser's extensions page).")
+                } else {
+                    t("Some files of the add-in could not be written. Close the browser and click \"Repair the add-in\" again.")
+                };
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(d) = w.upgrade() { d.set_steps(text.into()); }
+                });
             });
         });
     }

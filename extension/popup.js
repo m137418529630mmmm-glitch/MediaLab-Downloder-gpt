@@ -94,92 +94,28 @@ async function init() {
     box.hidden = false;
   });
 
-  // Blocked sites manager: hide floating download button on specific domains/URLs
-  const normSite = (raw) => {
-    const s = String(raw || "").trim().toLowerCase();
-    if (!s) return "";
+  // the button was turned off on this site (from its own help): back on
+  chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+    let site = "";
     try {
-      const u = /^https?:\/\//i.test(s) ? new URL(s) : new URL("https://" + s);
-      return u.hostname.replace(/^www\./, "").toLowerCase();
+      site = new URL((tabs && tabs[0] && tabs[0].url) || "").hostname.toLowerCase();
     } catch {
-      return s.replace(/^https?:\/\//i, "").split("/")[0].replace(/^www\./, "").trim();
+      return;
     }
-  };
-  let currentSite = "";
-  const blockInput = document.getElementById("blockSiteInput");
-  const blockAdd = document.getElementById("blockSiteAdd");
-  const blockCur = document.getElementById("blockCurrentSite");
-  const blockListEl = document.getElementById("blockedSitesList");
-  const renderBlocked = (sites) => {
-    const list = [...new Set((sites || []).map(normSite).filter(Boolean))];
-    if (blockCur && currentSite) {
-      blockCur.hidden = false;
-      const isBlocked = list.includes(currentSite);
-      const isAr = document.documentElement.lang === "ar";
-      blockCur.textContent = isBlocked
-        ? (isAr ? `إلغاء حظر ${currentSite}` : `Unblock ${currentSite}`)
-        : (isAr ? `حظر ${currentSite}` : `Block ${currentSite}`);
-      blockCur.dataset.blocked = isBlocked ? "1" : "0";
-    }
-    if (!blockListEl) return;
-    blockListEl.replaceChildren();
-    for (const h of list) {
-      const pill = document.createElement("span");
-      pill.className = "block-pill";
-      const txt = document.createElement("span");
-      txt.textContent = h;
-      const rm = document.createElement("button");
-      rm.type = "button";
-      rm.textContent = "×";
-      rm.title = "Remove";
-      rm.addEventListener("click", () => {
-        chrome.storage.local.get({ noButtonSites: [] }, ({ noButtonSites }) => {
-          const next = (noButtonSites || []).filter((x) => normSite(x) !== h);
-          chrome.storage.local.set({ noButtonSites: next });
+    chrome.storage.local.get({ noButtonSites: [] }, ({ noButtonSites }) => {
+      if (!site || !(noButtonSites || []).includes(site)) return;
+      const again = document.createElement("button");
+      again.className = "act";
+      again.textContent = `Show the video button on ${site} again`;
+      again.addEventListener("click", () => {
+        chrome.storage.local.set({ noButtonSites: noButtonSites.filter((h) => h !== site) }, () => {
+          again.textContent = "Done - reload the page";
+          again.disabled = true;
         });
       });
-      pill.append(txt, rm);
-      blockListEl.appendChild(pill);
-    }
-  };
-  const addBlockedSite = (raw) => {
-    const h = normSite(raw);
-    if (!h) return;
-    chrome.storage.local.get({ noButtonSites: [] }, ({ noButtonSites }) => {
-      const list = [...new Set([...(noButtonSites || []).map(normSite).filter(Boolean), h])];
-      chrome.storage.local.set({ noButtonSites: list.slice(-500) });
+      document.querySelector("section").appendChild(again);
     });
-  };
-  chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-    try {
-      const u = new URL((tabs && tabs[0] && tabs[0].url) || "");
-      if (/^https?:$/i.test(u.protocol)) currentSite = normSite(u.hostname);
-    } catch {}
-    chrome.storage.local.get({ noButtonSites: [] }, ({ noButtonSites }) => renderBlocked(noButtonSites));
   });
-  chrome.storage.onChanged.addListener((ch, area) => {
-    if (area === "local" && ch.noButtonSites) renderBlocked(ch.noButtonSites.newValue || []);
-  });
-  if (blockAdd && blockInput) {
-    const submitBlock = () => {
-      addBlockedSite(blockInput.value);
-      blockInput.value = "";
-    };
-    blockAdd.addEventListener("click", submitBlock);
-    blockInput.addEventListener("keydown", (e) => { if (e.key === "Enter") submitBlock(); });
-  }
-  if (blockCur) {
-    blockCur.addEventListener("click", () => {
-      if (!currentSite) return;
-      if (blockCur.dataset.blocked === "1") {
-        chrome.storage.local.get({ noButtonSites: [] }, ({ noButtonSites }) => {
-          chrome.storage.local.set({ noButtonSites: (noButtonSites || []).filter((x) => normSite(x) !== currentSite) });
-        });
-      } else {
-        addBlockedSite(currentSite);
-      }
-    });
-  }
 
   chrome.runtime.sendMessage({ type: "swiftget-status" }, (res) => {
     const el = document.getElementById("status");
@@ -239,12 +175,18 @@ async function init() {
 
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab) return;
+  const fallback = document.getElementById("nativeMediaFallback");
+  const raw = document.getElementById("rawMediaPanel");
+  let youtube = false;
+  try { youtube = /(^|\.)youtube\.com$|(^|\.)youtu\.be$/.test(new URL(tab.url).hostname); } catch {}
+  if (fallback && youtube) fallback.open = true;
+  if (raw && !on.checked) raw.hidden = true;
   liveMedia(tab, on.checked);
 }
 
 // the list follows the page while the popup is open: a video that starts to play is in it a moment later
 function liveMedia(tab, enabled) {
-  const state = { sig: null, pics: new Map(), asked: new Set(), tries: {}, items: [] };
+  const state = { sig: null, pics: new Map(), asked: new Set(), tries: {}, items: [], generation: 0, refreshing: false };
   const draw = () => showMedia(tab, state.items, state.pics);
   const scanPage = () => {
     if (!enabled || !tab || tab.id == null || !chrome.tabs || !chrome.tabs.sendMessage) return;
@@ -252,35 +194,56 @@ function liveMedia(tab, enabled) {
       chrome.tabs.sendMessage(tab.id, { type: "swiftget-scan-media" }, () => void chrome.runtime.lastError);
     } catch {}
   };
-  const pull = () =>
+  const pull = () => {
+    if (state.refreshing) return;
+    const generation = state.generation;
     chrome.runtime.sendMessage({ type: "swiftget-get-media", tabId: tab.id }, (items) => {
-      if (chrome.runtime.lastError) return;
+      if (chrome.runtime.lastError || generation !== state.generation) return;
       const list = enabled ? items || [] : [];
       state.items = list;
-      const sig = JSON.stringify(list.filter((i) => i.audio || (i.yt && (i.yt.quality === "audio" || i.yt.quality === "mp3"))).map((i) => [i.label, i.url || i.resolve || "", i.name || "", i.t || 0]));
+      // the small pictures: asked for once for each video, then kept
+      const need = [...new Set(list.map((i) => i.metaId).filter((id) => id && !state.asked.has(id)))];
+      if (need.length) {
+        need.forEach((id) => state.asked.add(id));
+        chrome.runtime.sendMessage({ type: "swiftget-get-pics", tabId: tab.id, ids: need }, (res) => {
+          if (chrome.runtime.lastError || !res || generation !== state.generation) return;
+          for (const [id, p] of Object.entries(res)) state.pics.set(id, p);
+          state.sig = null; // draw again with the pictures
+          draw();
+        });
+      }
+      // pictures taken a moment after the video started: asked again for the ones that had none
+      for (const [id, p] of state.pics) {
+        if (p.thumb || (p.frames && p.frames.length)) continue;
+        state.tries[id] = (state.tries[id] || 0) + 1;
+        if (state.tries[id] <= 6) state.asked.delete(id); // (a few times, not for ever)
+      }
+      const sig = JSON.stringify(list.map((i) => [i.label, i.url || i.resolve || "", i.name || "", i.thumb || "", i.previewSeg || "", i.yt && i.yt.size || i.size || 0, i.yt && i.yt.subtitles && i.yt.subtitles.length || 0])) + state.pics.size;
       if (sig === state.sig) return;
       state.sig = sig;
       draw();
     });
+  };
   document.getElementById("mediaClear").addEventListener("click", (e) => {
     e.preventDefault();
     e.stopPropagation();
-    chrome.runtime.sendMessage({ type: "ml-clear-vdh-tab", tabId: tab.id }, () => {
-      void chrome.runtime.lastError;
-      chrome.runtime.sendMessage({ type: "swiftget-clear-tab", tabId: tab.id }, () => {
-        void chrome.runtime.lastError;
-        state.sig = null;
-        const vf = document.getElementById("vdhFrame");
-        if (vf) vf.src = "content/popup.html?r=" + Date.now();
-        scanPage();
-        pull();
-      });
+    if (state.refreshing) return;
+    state.refreshing = true;
+    state.generation++;
+    state.items = []; state.pics.clear(); state.asked.clear(); state.tries = {};
+    state.sig = null; draw();
+    const refresh = document.getElementById("mediaClear"); refresh.disabled = true;
+    chrome.runtime.sendMessage({ type: "swiftget-clear-tab", tabId: tab.id }, () => {
+      state.refreshing = false; refresh.disabled = false;
+      state.sig = null;
+      scanPage();
+      pull();
     });
   });
   scanPage();
   pull();
-  setTimeout(pull, 500);
-  setInterval(pull, 2500);
+  setTimeout(pull, 350);
+  setInterval(pull, 1200);
 }
 
 // the list of styles in the add-in's own colours (the browser's own list is blue)
@@ -805,7 +768,6 @@ async function resolveHlsSegments(hlsUrl, referrer) {
 }
 
 function scheduleFrameCapture(g, tab, onCaptured) {
-  return;
   if (!g || !g.key) return;
   if (capturedPics.has(g.key)) {
     onCaptured(capturedPics.get(g.key));
@@ -981,7 +943,7 @@ function groupMedia(real, tab, pageName, pics = new Map()) {
       } else audios.push(m);
       continue;
     }
-    const key = m.yt ? "yt:" + (m.yt.source || "") : m.resolve ? "resolve" : "s:" + (m.family || familyOf(m.url || ""));
+    const key = m.yt ? "yt:" + (m.yt.source || "") : "s:" + (m.family || familyOf(m.url || m.resolve || ""));
     const g = videoGroups.get(key) || { key, yt: !!m.yt, opts: [], name: (m.yt && m.yt.title) || "" };
     g.opts.push(m);
     videoGroups.set(key, g);
@@ -997,15 +959,14 @@ function groupMedia(real, tab, pageName, pics = new Map()) {
   }
   const groups = [...videoGroups.values()];
   // "other qualities of this stream" only when nothing better is there
-  const hasReal = groups.some((g) => !g.audio && g.opts.some((o) => !o.resolve));
-  const videoList = groups.filter((g) => !g.audio && (hasReal ? g.opts.some((o) => !o.resolve) : true));
+  const videoList = groups.filter((g) => !g.audio);
   const audioList = [...groups.filter((g) => g.audio), ...audios.map((m) => ({ file: m, opts: [m], name: fileTitle(m.url) }))];
   const cleanTabTitle = (t) =>
     String(t || "")
       .replace(/\s*[-|·—]\s*(YouTube|Artlist|Pexels|Pixabay|Storyblocks|Vimeo|Dailymotion|Shutterstock|Envato|Pond5).*$/i, "")
       .trim();
   videoList.forEach((g, i) => {
-    g.opts = g.opts.filter((o) => !(hasReal && o.resolve));
+    if (g.opts.some((o) => !o.resolve && heightOfItem(o))) g.opts = g.opts.filter((o) => !o.resolve);
     // the same quality twice: once
     const seen = new Set();
     g.opts = g.opts.filter((o) => {
@@ -1060,41 +1021,16 @@ function groupMedia(real, tab, pageName, pics = new Map()) {
   return { videoList, audioList };
 }
 
-let vdhMediaCount = 0;
-function updateVideoTabLabel() {
-  const tabV = document.getElementById("tabVideo");
-  if (!tabV) return;
-  const isAr = document.documentElement.lang === "ar";
-  tabV.textContent = `${isAr ? "فيديو" : "Video"} (${vdhMediaCount})`;
-}
-if (typeof window !== "undefined") {
-  window.addEventListener("message", (ev) => {
-    const d = ev && ev.data;
-    if (!d || d.type !== "ml-vdh-state") return;
-    if (typeof d.count === "number") {
-      vdhMediaCount = d.count;
-      updateVideoTabLabel();
-    }
-    if (typeof d.height === "number") {
-      const vf = document.getElementById("vdhFrame");
-      if (vf) vf.style.height = `${Math.max(220, Math.min(370, d.height))}px`;
-    }
-  });
-}
-
 function showMedia(tab, all, pics = new Map()) {
   const box = document.getElementById("media");
-  const vdhWrap = document.getElementById("vdhWrap");
-  const ytPlBox = document.getElementById("ytPlaylistRow");
   const tabV = document.getElementById("tabVideo");
   const tabA = document.getElementById("tabAudio");
   const real = all.filter((m) => !m.disabled);
   const pageName = (tab.title || "video").replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_").slice(0, 120);
 
   const { videoList, audioList } = groupMedia(real, tab, pageName, pics);
-  const isAr = document.documentElement.lang === "ar";
-  tabV.textContent = `${isAr ? "فيديو" : "Video"} (${vdhMediaCount})`;
-  tabA.textContent = `${isAr ? "صوت" : "Audio"} (${audioList.length})`;
+  tabV.textContent = `Video (${videoList.length})`;
+  tabA.textContent = `Audio (${audioList.length})`;
 
   const send = (item, fileBase, btn) => {
     btn.disabled = true;
@@ -1105,7 +1041,7 @@ function showMedia(tab, all, pics = new Map()) {
     };
     if (item.resolve) {
       // a stream: its qualities come from the program, shown in its place
-      chrome.runtime.sendMessage({ type: "swiftget-resolve-video", resolve: item.resolve }, (res) => {
+      chrome.runtime.sendMessage({ type: "swiftget-resolve-video", resolve: item.resolve, tabId: tab.id, frameId: item.frameId, referrer: item.referrer || tab.url }, (res) => {
         if (!res || res.error || !res.items) {
           btn.disabled = false;
           btn.textContent = (res && res.error) || "App not running";
@@ -1182,7 +1118,7 @@ function showMedia(tab, all, pics = new Map()) {
       let sel = null;
       if (g.opts.length > 1) {
         sel = document.createElement("select");
-        g.opts.forEach((o, i) => sel.add(new Option(o.label, String(i))));
+        g.opts.forEach((o, i) => sel.add(new Option(o.label + (o.yt && o.yt.size ? " · " + o.sub : ""), String(i))));
         info.appendChild(sel);
       } else {
         const small = document.createElement("small");
@@ -1192,6 +1128,23 @@ function showMedia(tab, all, pics = new Map()) {
       const btn = document.createElement("button");
       btn.textContent = "Download";
       btn.addEventListener("click", () => send(g.opts[sel ? Number(sel.value) : 0], safe(g.name), btn));
+      const tracks = g.opts.find((o) => o.yt && o.yt.source && o.yt.subtitles && o.yt.subtitles.length);
+      if (tracks) {
+        const sub = document.createElement("select");
+        sub.add(new Option("Subtitles / SRT", ""));
+        tracks.yt.subtitles.forEach((t) => sub.add(new Option(t.name + (t.auto ? " (auto)" : ""), t.code)));
+        const get = document.createElement("button");
+        get.textContent = "SRT"; get.disabled = true;
+        sub.addEventListener("change", () => get.disabled = !sub.value);
+        get.addEventListener("click", () => {
+          if (!sub.value) return;
+          get.disabled = true; get.textContent = "…";
+          chrome.runtime.sendMessage({ type: "swiftget-subtitles", page: tracks.yt.source, langs: [sub.value], format: "srt", title: g.name }, (r) => {
+            get.textContent = r && r.ok ? "SRT ✔" : "Retry SRT"; get.disabled = false;
+          });
+        });
+        info.append(sub, get);
+      }
       row.append(thumb, info, btn);
       box.appendChild(row);
     });
@@ -1252,45 +1205,17 @@ function showMedia(tab, all, pics = new Map()) {
       box.appendChild(row);
     });
   };
-  const drawVdhVideo = () => {
-    if (vdhWrap) vdhWrap.hidden = false;
-    if (box) box.hidden = true;
-    if (ytPlBox) {
-      ytPlBox.replaceChildren();
-      if (/youtube\.com/i.test(tab.url || "") && /[?&]list=/.test(tab.url || "")) {
-        const row = document.createElement("div");
-        row.className = "media";
-        const info = document.createElement("div");
-        info.textContent = isAr ? "كل فيديوهات قائمة التشغيل" : "All videos of this playlist";
-        const btn = document.createElement("button");
-        btn.className = "all";
-        btn.textContent = isAr ? "تحميل الكل" : "Download all";
-        btn.addEventListener("click", () =>
-          chrome.runtime.sendMessage({ type: "swiftget-playlist", url: tab.url }, (res) => {
-            btn.textContent = res && res.ok ? (isAr ? "تم الفتح ✔" : "Opened ✔") : (isAr ? "البرنامج مغلق" : "App not running");
-          })
-        );
-        row.append(info, btn);
-        ytPlBox.appendChild(row);
-      }
-    }
-  };
   const show = (which) => {
     stopPlayer();
     tabV.classList.toggle("on", which === "video");
     tabA.classList.toggle("on", which === "audio");
-    if (which === "video") {
-      drawVdhVideo();
-    } else {
-      if (vdhWrap) vdhWrap.hidden = true;
-      if (ytPlBox) ytPlBox.replaceChildren();
-      if (box) box.hidden = false;
-      drawAudio();
-    }
+    if (which === "video") drawVideo();
+    else drawAudio();
   };
   tabV.onclick = () => ((showMedia.which = "video"), show("video"));
   tabA.onclick = () => ((showMedia.which = "audio"), show("audio"));
-  if (!showMedia.which) showMedia.which = "video";
+  const first = !showMedia.which;
+  if (first || (showMedia.which === "video" && !videoList.length && audioList.length)) showMedia.which = !videoList.length && audioList.length ? "audio" : "video";
   show(showMedia.which);
 }
 
@@ -1315,7 +1240,7 @@ init();
     qualityH3: "الجودة",
     best: "الأفضل",
     mediaSum: "الوسائط في هذه الصفحة",
-    startAgain: "↻ إعادة البحث",
+    startAgain: "إعادة البحث",
     onText: "إضافة MediaLab Downloader مفعّلة",
     onHint: "التحميلات والفيديوهات في المتصفح تذهب إلى MediaLab Downloader",
     offText: "إضافة MediaLab Downloader متوقفة",
@@ -1338,7 +1263,7 @@ init();
     qualityH3: "Quality",
     best: "Best",
     mediaSum: "Media on this page",
-    startAgain: "↻ Start again",
+    startAgain: "Rescan media",
     onText: "MediaLab Downloader is on",
     onHint: "Downloads and videos of this browser go to MediaLab Downloader",
     offText: "MediaLab Downloader is off",
@@ -1367,15 +1292,6 @@ init();
     if (sizes[2]) sizes[2].textContent = T.btnAlpha;
     setText("#scaleReset", T.btnReset);
     setText("#secSettings .check > span", T.fullscreen);
-    setText("#blockTitle", ar ? "إخفاء زر التحميل العائم في مواقع محددة" : "Hide floating button on sites");
-    setText("#blockSiteAdd", ar ? "حظر" : "Block");
-    const bi = document.getElementById("blockSiteInput");
-    if (bi) bi.placeholder = ar ? "أدخل رابط أو اسم الموقع..." : "example.com or https://...";
-    const bc = document.getElementById("blockCurrentSite");
-    if (bc && !bc.hidden) {
-      const host = bc.textContent.replace(/^(Block|Unblock|حظر|إلغاء حظر)\s+/i, "");
-      if (host) bc.textContent = bc.dataset.blocked === "1" ? (ar ? `إلغاء حظر ${host}` : `Unblock ${host}`) : (ar ? `حظر ${host}` : `Block ${host}`);
-    }
     setText("#secYoutube > summary", T.ytSum);
     const h3s = document.querySelectorAll("#secYoutube .quick h3");
     if (h3s[0]) h3s[0].textContent = T.ytLinkH3;

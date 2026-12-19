@@ -47,6 +47,8 @@ fn host_file_name() -> &'static str {
 
 /// At start (on its own thread): the helper in place and the browsers told.
 pub(crate) fn install(data_dir: &Path) {
+    static INSTALL_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = INSTALL_LOCK.lock_ok();
     let Some(exe) = std::env::current_exe().ok() else { return };
     let Some(src) = exe.parent().map(|d| d.join(host_file_name())).filter(|p| p.is_file()) else {
         return; // a build without the helper: the add-in keeps the port
@@ -73,7 +75,6 @@ pub(crate) fn install(data_dir: &Path) {
     for folder in crate::browser::extension_folders() {
         ids.insert(chrome_id_for_path(&folder));
     }
-    ids.insert("lmjnegcaeklhafolokijcfjliaokphfk".to_string());
     let _ = write_if_changed(&dir.join("chromium.json"), chromium_manifest(&host, &ids).as_bytes());
     let _ = write_if_changed(&dir.join("firefox.json"), firefox_manifest(&host).as_bytes());
     *STATE.lock_ok() = Some(State { dir: dir.clone(), ids });

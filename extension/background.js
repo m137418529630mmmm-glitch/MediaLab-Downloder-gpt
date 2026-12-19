@@ -11,7 +11,7 @@
 //     the keys that skip / force MediaLab Downloader, the video panel
 
 // Chrome / Edge / Opera load yt-core.js here; Firefox lists it in its manifest
-if (typeof YT_ITAGS === "undefined" && typeof importScripts === "function") { try { importScripts("yt-core.js"); } catch {} }
+if (typeof importScripts === "function" && !globalThis.MediaLabYtCore) importScripts("yt-core.js");
 
 // enabled: the on / off switch of the add-in's window (off = the browser
 // keeps its downloads and no buttons are shown on videos)
@@ -1110,7 +1110,6 @@ async function justTaken(url) {
 const DECIDE_EARLY = !!(chrome.downloads.onDeterminingFilename && chrome.downloads.onDeterminingFilename.addListener);
 if (DECIDE_EARLY) {
   chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
-    if (item && item.byExtensionId && typeof chrome !== "undefined" && chrome.runtime && item.byExtensionId === chrome.runtime.id) { if (typeof globalThis.__vdhOnDeterminingFilename === "function") { globalThis.__vdhOnDeterminingFilename(item, suggest); } else { try { suggest(); } catch (_) {} } return false; }
     let answered = false;
     const keep = () => {
       if (!answered) {
@@ -1262,6 +1261,14 @@ function optionItems(resolved, source) {
 /** Everything the page button and the popup show, in one list. */
 // what the page's video is called and how it looks, told by the page's script at the time the
 // mouse (or the player) came to it: the streams that open right after belong to it
+const tabEpoch = new Map();
+const epochOf = (tabId) => tabEpoch.get(tabId) || 0;
+const mediaWrites = new Map();
+function mediaWrite(tabId, fn) {
+  const run = (mediaWrites.get(tabId) || Promise.resolve()).catch(() => {}).then(fn);
+  mediaWrites.set(tabId, run);
+  return run.finally(() => { if (mediaWrites.get(tabId) === run) mediaWrites.delete(tabId); });
+}
 const lastHoverAt = new Map(); // tabId -> when the mouse last came to a video / card
 const metaKey = (tabId) => `metas_${tabId}`;
 async function loadMetas(tabId) {
@@ -1314,11 +1321,11 @@ function metaFor(list, t, claimed = null) {
       best = x;
     }
   }
-  if (!best && claimed) return metaFor(list, t, null);
+
   return best;
 }
 function matchMetaForMedia(metaList, m, familyMap, claimedIds) {
-  const fam = streamFamily(m.url);
+  const fam = (m.frameId || 0) + ":" + streamFamily(m.url);
   if (familyMap && familyMap.has(fam)) return familyMap.get(fam);
   const urlTokens = tokensOfUrl(m.url);
   let mt = null;
@@ -1337,14 +1344,8 @@ function matchMetaForMedia(metaList, m, familyMap, claimedIds) {
   if (!mt && m.meta && (m.meta.title || m.meta.thumb)) {
     mt = metaList.find((x) => x.id === m.meta.id) || m.meta;
   }
-  // 3. Timestamp proximity match (against live video/hover events)
-  if (!mt && m.t) {
-    mt = metaFor(metaList, m.t, claimedIds);
-  }
-  // 4. Fallback to unclaimed scanned card on the page
-  if (!mt && claimedIds) {
-    mt = metaList.find((x) => !claimedIds.has(x.id) && (x.title || x.thumb));
-  }
+  // No timestamp/card-order guess: nearby videos may be unrelated.
+  if (mt && m.frameId != null && mt.frameId != null && m.frameId !== mt.frameId) mt = null;
   if (mt && mt.id && claimedIds) claimedIds.add(mt.id);
   if (mt && familyMap) familyMap.set(fam, mt);
   return mt;
@@ -1356,7 +1357,9 @@ function streamAttrs(metaList, m, familyMap, claimedIds) {
   const thumb = (mt && mt.thumb && /^https?:/i.test(mt.thumb) ? mt.thumb : "") || (m.thumb && /^https?:/i.test(m.thumb) ? m.thumb : "");
   return {
     t: m.t || 0,
-    family: streamFamily(m.url),
+    family: (m.frameId || 0) + ":" + streamFamily(m.url),
+    frameId: m.frameId || 0,
+    ...(m.referrer ? { referrer: m.referrer } : {}),
     ...(m.previewSeg ? { previewSeg: m.previewSeg } : {}),
     ...(m.previewSegs && m.previewSegs.length ? { previewSegs: m.previewSegs } : {}),
     ...(m.initSeg ? { initSeg: m.initSeg } : {}),
@@ -1378,7 +1381,8 @@ function streamFamily(url) {
     if (numId) return u.host + "/id-" + numId[1];
     // distinct files in the same CDN directory (e.g. preview-foo.mp4 vs preview-bar.mp4) stay separate
     const cleanPath = u.pathname.replace(/(?:[_-](?:1080|720|540|480|360|240|4k|hd|sd|low|high|med)p?)+(?=\.[a-z0-9]{2,5}$)/i, "");
-    return u.host + cleanPath;
+    const identity = ["id", "video_id", "videoId", "asset", "file", "v"].map((k) => u.searchParams.has(k) ? k + "=" + u.searchParams.get(k) : "").filter(Boolean).join("&");
+    return u.host + cleanPath + (identity ? "?" + identity : "");
   } catch {
     return url;
   }
@@ -1414,12 +1418,17 @@ async function itemsForTab(tabId, since = 0) {
       items.push(...optionItems(yt.resolved, `https://www.youtube.com/watch?v=${yt.videoId}`));
     } else {
       // fallback: streams captured from the player itself
-      for (const o of buildOptions(yt.streams, appConfig && appConfig.mp3Kbps)) items.push({ label: o.label, sub: o.sub, yt: o });
+      // Do not let a partially captured low-quality stream replace an active
+      // resolver result, and never offer it after an explicit DRM failure.
+      if (!yt.resolving && !isDrm(yt.resolveError || "")) {
+        for (const o of buildOptions(yt.streams, appConfig && appConfig.mp3Kbps).filter(o => o.size > 0))
+          items.push({ label: o.label, sub: o.sub, yt: { ...o, source: `https://www.youtube.com/watch?v=${yt.videoId}` } });
+      }
       if (!items.length) {
         if (yt.resolving) {
           items.push({ label: "Getting video qualities…", sub: "This takes a few seconds", disabled: true });
         } else if (yt.resolveError) {
-          items.push({ label: "Can't get this video", sub: yt.resolveError, disabled: true });
+          items.push(isDrm(yt.resolveError) ? {label:drmText(),disabled:true,drm:true} : { label: "Can't get this video", sub: yt.resolveError, disabled: true });
         } else if (yt.sabr) {
           items.push({
             label: "This video needs MediaLab Downloader",
@@ -1431,12 +1440,11 @@ async function itemsForTab(tabId, since = 0) {
     }
   }
   const resolvedFound = items.some((i) => i.yt);
-  let hlsAsked = false;
   const familyMap = new Map();
   const claimedIds = new Set();
   for (const m of media) {
     // when the app already found the real qualities, raw streams are noise
-    if (resolvedFound && /HLS|DASH|video/i.test(m.type)) continue;
+    if (resolvedFound && yt && (m.frameId || 0) === 0 && /HLS|DASH|video/i.test(m.type)) continue;
     const common = streamAttrs(metaList, m, familyMap, claimedIds);
     if (m.dash) {
       // its qualities are read by the app when it is clicked
@@ -1446,6 +1454,12 @@ async function itemsForTab(tabId, since = 0) {
     if (m.type === "HLS stream") {
       // a quality list of a stream whose qualities are listed already
       if (m.child) continue;
+      if (!m.validated) {
+        // A confirmed MIME response may need the player's own cookies/headers.
+        // Offer an explicit validation step instead of a broken raw download.
+        if (m.headerVerified) items.push({ label: "Check stream qualities…", sub: m.url, resolve: m.url, ext: "mp4", ...common });
+        continue;
+      }
       if (m.master && !m.master.separateAudio) {
         // every quality of the stream, read from its playlist
         for (const v of m.master.variants) {
@@ -1466,8 +1480,7 @@ async function itemsForTab(tabId, since = 0) {
       }
       // saved as an MP4 file; the quality first when the address tells it
       items.push({ label: `${qualityOf(m.url) || "Video"} · MP4 · stream`, sub: m.url, url: m.url, ext: "ts", ...common });
-      if (!hlsAsked && !m.media) {
-        hlsAsked = true;
+      if (!m.media) {
         items.push({ label: "Other qualities of this stream…", sub: m.url, resolve: m.url, ext: "mp4", ...common });
       }
       continue;
@@ -1487,29 +1500,42 @@ async function itemsForTab(tabId, since = 0) {
 }
 
 /**
- * What the menus offer: H.264 MP4 video (what Premiere and every editor opens), up to 1080p,
- * and MP3 for sound. WEBM / VP9 / AV1 / 4K are left out; a site that gives nothing else still
- * shows what it gives.
+ * One MP4-compatible video choice per height and asset. HLS has a single
+ * rendition per height; the engine remuxes it when possible. Audio is separate.
  */
 function wantedOnly(list) {
-  const real = list.filter((i) => !i.disabled);
+  const groups = new Map();
   const rest = list.filter((i) => i.disabled);
-  const ext = (i) => String((i.yt && i.yt.ext) || i.ext || "").toLowerCase();
-  const codec = (i) => String((i.yt && i.yt.codec) || "").toUpperCase();
-  const high = (i) => {
-    const m = /(\d{3,4})p/i.exec((i.yt && i.yt.quality) || i.label || "");
-    return m ? Number(m[1]) : 0;
-  };
-  const isAudio = (i) => (i.yt ? i.yt.quality === "audio" || i.yt.quality === "mp3" : !!i.audio);
-  let video = real.filter((i) => !isAudio(i));
-  let audio = real.filter(isAudio);
-  const plain = video.filter((i) => !/VP9|VP8|AV1|HEVC|H\.265/.test(codec(i)) && !/^(webm|mkv|ogv|flv)$/.test(ext(i)));
-  if (plain.length) video = plain;
-  const upTo1080 = video.filter((i) => !high(i) || high(i) <= 1080);
-  if (upTo1080.length) video = upTo1080;
-  const mp3 = audio.filter((i) => ext(i) === "mp3" || (i.yt && i.yt.quality === "mp3"));
-  if (mp3.length) audio = mp3;
-  return [...video, ...audio, ...rest];
+  for (const i of list.filter((i) => !i.disabled)) {
+    if (i.yt && (!/^https?:\/\//i.test(i.yt.videoUrl || "") || Number(i.yt.duration) > 7 * 86400)) continue;
+    const key = i.yt ? "yt:" + (i.yt.source || "") : i.family || i.url || i.resolve || "";
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(i);
+  }
+  const output = [];
+  for (const group of groups.values()) {
+    const ext = (i) => String((i.yt && i.yt.ext) || i.ext || "").toLowerCase();
+    const audio = (i) => i.yt ? ["audio", "mp3"].includes(i.yt.quality) : !!i.audio;
+    const height = (i) => Number((/(\d{3,4})p/i.exec((i.yt && i.yt.quality) || i.label || "") || [])[1]) || 0;
+    let video = group.filter((i) => !audio(i));
+    const mp4 = video.filter((i) => ext(i) === "mp4" || ext(i) === "ts" || i.resolve);
+    if (video.length && !mp4.length) rest.push({label:"No MP4 or supported stream for this video",disabled:true});
+    video = mp4;
+    const score = (i) => (i.resolve ? -10 : 0) + (ext(i) === "mp4" ? 8 : 0) + ((i.yt && i.yt.codec === "H.264") ? 4 : 0) + ((i.size || (i.yt && i.yt.size)) ? 1 : 0);
+    video.sort((a,b) => height(b) - height(a) || score(b)-score(a));
+    const seen = new Set();
+    for (const i of video) {
+      const key = height(i) ? "h" + height(i) : i.resolve ? "resolve" : i.url || (i.yt && i.yt.videoUrl) || i.label;
+      if (seen.has(key)) continue;
+      if (i.resolve && video.some((v) => !v.resolve && height(v))) continue;
+      seen.add(key);
+      output.push(ext(i) === "ts" ? { ...i, label: i.label.replace(/\bTS\b/gi, "MP4"), ...(i.yt ? { yt: { ...i.yt, label: i.yt.label.replace(/\bTS\b/gi, "MP4") } } : {}) } : i);
+    }
+    const sounds = group.filter(audio);
+    const mp3 = sounds.filter((i) => ext(i) === "mp3");
+    output.push(...(mp3.length ? mp3 : sounds));
+  }
+  return [...output, ...rest];
 }
 
 /** "720p" when a stream's address says which quality it is. */
@@ -1535,7 +1561,11 @@ async function pushToTab(tabId) {
       return;
     }
     const items = await itemsForTab(tabId);
-    // Badge count is managed by the Media ("الوسائط") engine
+    const ownCount = new Set(items.filter((i) => !i.disabled && !i.audio && !(i.yt && ["audio","mp3"].includes(i.yt.quality))).map((i) => i.yt ? "yt:" + (i.yt.source || "") : i.family || i.resolve || i.url)).size;
+    const rawCount = globalThis.MediaLabRaw?.count?.(tabId) || 0;
+    const count = rawCount || ownCount;
+    Promise.resolve(chrome.action.setBadgeBackgroundColor({ color: "#E95432" })).catch(() => {});
+    Promise.resolve(chrome.action.setBadgeText({ tabId, text: count ? String(count) : "" })).catch(() => {});
     Promise.resolve(chrome.tabs.sendMessage(tabId, { type: "swiftget-media", items })).catch(() => {});
   } catch {}
 }
@@ -1544,6 +1574,11 @@ async function pushToTab(tabId) {
 // video's stream a moment before the browser tells the add-in that the address changed:
 // what was seen in that moment belongs to the new page and is kept
 async function clearTab(tabId, keepFresh = false) {
+  tabEpoch.set(tabId, epochOf(tabId) + 1);
+  resolving.delete(tabId);
+  seenStreams.delete(tabId);
+  await (mediaWrites.get(tabId) || Promise.resolve()).catch(() => {});
+  await metaQueue;
   const key = `media_${tabId}`;
   if (!keepFresh) await chrome.storage.session.remove(metaKey(tabId));
   let keep = [];
@@ -1582,12 +1617,17 @@ chrome.storage.onChanged.addListener((ch, area) => {
 
 async function addMedia(tabId, item) {
   if (!enabledNow) return;
+  const epoch = epochOf(tabId);
+  return mediaWrite(tabId, async () => {
+  if (epoch !== epochOf(tabId)) return;
   const key = `media_${tabId}`;
   const current = (await chrome.storage.session.get(key))[key] || [];
   item.t = Date.now(); // when it was seen: which video it belongs to is told by this
-  const same = current.find((m) => m.url === item.url);
+  const same = current.find((m) => m.url === item.url && (m.frameId || 0) === (item.frameId || 0));
   if (same) {
     // the same stream opened again (a preview played again): it is the newest again
+    same.size = item.size || same.size;
+    same.headerVerified = same.headerVerified || item.headerVerified;
     same.t = item.t;
     if (item.meta && (item.meta.title || item.meta.thumb)) same.meta = item.meta;
     await chrome.storage.session.set({ [key]: current });
@@ -1597,7 +1637,8 @@ async function addMedia(tabId, item) {
   while (current.length > 25) current.shift();
   await chrome.storage.session.set({ [key]: current });
   pushToTab(tabId);
-  if (item.type === "HLS stream") readHls(tabId, item.url).catch(() => {});
+  if (item.type === "HLS stream") readHls(tabId, item.url, item.frameId || 0, epoch).catch(() => {});
+  });
 }
 
 function parseHlsMediaPreview(text, base) {
@@ -1673,11 +1714,13 @@ function parseHlsMaster(text, base) {
   return { variants: unique, separateAudio };
 }
 
-async function readHls(tabId, url) {
+async function readHls(tabId, url, frameId = 0, epoch = epochOf(tabId)) {
   let tabUrl = "";
   try {
     const tab = await chrome.tabs.get(tabId).catch(() => null);
-    tabUrl = (tab && tab.url) || "";
+    const { media } = await readTab(tabId);
+    const item = media.find((m) => m.url === url && (m.frameId || 0) === frameId);
+    tabUrl = (item && item.referrer) || (tab && tab.url) || "";
     if (tabUrl) await previewRules(url, tabUrl);
   } catch {}
   const fetchText = async (u) => {
@@ -1697,16 +1740,20 @@ async function readHls(tabId, url) {
   const text = await fetchText(url);
   if (!/^\s*#EXTM3U/.test(text)) return;
   const master = parseHlsMaster(text, url);
+  if (!master && !/#EXTINF:/i.test(text)) return;
   let masterPv = null;
   if (master && master.variants.length) {
     const pick = master.variants[master.variants.length - 1] || master.variants[0];
     const subText = await fetchText(pick.url);
     if (/^\s*#EXTM3U/.test(subText)) masterPv = parseHlsMediaPreview(subText, pick.url);
   }
+  await mediaWrite(tabId, async () => {
+  if (epoch !== epochOf(tabId)) return;
   const key = `media_${tabId}`;
   const current = (await chrome.storage.session.get(key))[key] || [];
-  const me = current.find((m) => m.url === url);
+  const me = current.find((m) => m.url === url && (m.frameId || 0) === frameId);
   if (!me) return;
+  me.validated = true;
   if (master) {
     me.master = master;
     if (masterPv) {
@@ -1718,7 +1765,7 @@ async function readHls(tabId, url) {
     const inside = new Set(master.variants.map((v) => v.url));
     const fam = streamFamily(url);
     for (const m of current) {
-      if (m !== me && (inside.has(m.url) || (m.media && streamFamily(m.url) === fam))) {
+      if (m !== me && (m.frameId || 0) === frameId && inside.has(m.url)) {
         m.child = true;
         if (m.previewSeg && !me.previewSeg) {
           me.previewSeg = m.previewSeg;
@@ -1737,7 +1784,7 @@ async function readHls(tabId, url) {
     }
     const fam = streamFamily(url);
     for (const m of current) {
-      if (m.master && (m.master.variants.some((v) => v.url === url) || streamFamily(m.url) === fam)) {
+      if (m.master && (m.frameId || 0) === frameId && m.master.variants.some((v) => v.url === url)) {
         me.child = true;
         if (pv && !m.previewSeg) {
           m.previewSeg = pv.previewSeg;
@@ -1749,6 +1796,7 @@ async function readHls(tabId, url) {
   }
   await chrome.storage.session.set({ [key]: current });
   pushToTab(tabId);
+  });
 }
 
 /** "1080p" (or the bit rate when the list does not say the size). */
@@ -1770,10 +1818,10 @@ chrome.webRequest.onHeadersReceived.addListener(
     const isHls = HLS_TYPE.test(type) || /\.m3u8(\?|$)/i.test(url);
     // DASH: a list of the parts of a video in several qualities (.mpd)
     const isDash = DASH_TYPE.test(type) || /\.mpd(\?|$)/i.test(url);
-    const isMedia = MEDIA_TYPE.test(type) && !type.includes("mp2t"); // skip HLS chunks
+    const isMedia = MEDIA_TYPE.test(type) && !type.includes("mp2t") && !/\.(?:m4s|ts|cmfv|cmfa)(?:[?#]|$)/i.test(url); // skip HLS chunks
     if (!isHls && !isDash && !isMedia) return;
     if (isDash) {
-      addMedia(d.tabId, { url, type: "DASH stream", size: 0, ext: "mp4", dash: true }).catch(() => {});
+      addMedia(d.tabId, { url, type: "DASH stream", size: 0, ext: "mp4", dash: true, frameId: d.frameId || 0, referrer: d.documentUrl || d.initiator || "" }).catch(() => {});
       return;
     }
     // byte-range pieces of a bigger stream can't be saved as a file
@@ -1788,7 +1836,10 @@ chrome.webRequest.onHeadersReceived.addListener(
 
     addMedia(d.tabId, {
       url,
+      frameId: d.frameId || 0,
+      referrer: d.documentUrl || d.initiator || "",
       type: isHls ? "HLS stream" : type.split(";")[0],
+      headerVerified: isHls && HLS_TYPE.test(type),
       size,
       ext: isHls ? "ts" : (type.split("/")[1] || "mp4").split(";")[0].replace("x-matroska", "mkv").replace("mpeg", "mp3"),
     }).catch(() => {});
@@ -1880,6 +1931,7 @@ async function sendSubtitles(page, langs, format, title) {
     {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-SwiftGet": "1" },
+      startApp: true,
       body: JSON.stringify({ url: page, langs, format: format === "vtt" ? "vtt" : "srt", title: title || "" }),
     },
     125000
@@ -1915,7 +1967,7 @@ async function quickDownload(link, quality) {
     pick = videos[0];
   } else {
     const h = parseInt(quality, 10) || 0;
-    pick = videos.find((i) => qualityHeight(i) === h) || videos.find((i) => qualityHeight(i) < h) || videos[videos.length - 1];
+    pick = videos.find((i) => qualityHeight(i) === h);
   }
   if (!pick) throw new Error("No quality of this video fits");
   await downloadVideo(pick.yt, r.resolved.title, page, null, undefined);
@@ -1923,15 +1975,19 @@ async function quickDownload(link, quality) {
 }
 
 /** Referer / Origin for the add-in's own requests of one sound (the popup's play button). */
+const previewRuleIds = [];
 async function previewRules(url, referrer) {
   if (!/^https?:/i.test(url) || !/^https?:/i.test(referrer)) return;
   if (!chrome.declarativeNetRequest || !chrome.declarativeNetRequest.updateSessionRules) return;
   const u = new URL(url);
   let hash = 0;
-  for (const c of u.host) hash = (hash * 31 + c.charCodeAt(0)) % 90000;
+  for (const c of u.href) hash = (hash * 31 + c.charCodeAt(0)) % 90000;
   const id = 9000000 + hash;
+  const older = previewRuleIds.filter((v) => v !== id);
+  const removeRuleIds = [id, ...older.slice(0, Math.max(0, older.length - 63))];
+  previewRuleIds.splice(0, previewRuleIds.length, ...older.slice(-63), id);
   await chrome.declarativeNetRequest.updateSessionRules({
-    removeRuleIds: [id],
+    removeRuleIds,
     addRules: [
       {
         id,
@@ -1943,7 +1999,7 @@ async function previewRules(url, referrer) {
             { header: "Origin", operation: "set", value: new URL(referrer).origin },
           ],
         },
-        condition: { urlFilter: `||${u.host}`, tabIds: [-1], resourceTypes: ["media", "xmlhttprequest", "image", "other"] },
+        condition: { regexFilter: "^" + u.href.replace(/[.*+?^$\{\}()|[\]\\]/g, "\\$&") + "$", tabIds: [-1], resourceTypes: ["media", "xmlhttprequest", "image", "other"] },
       },
     ],
   });
@@ -1972,6 +2028,8 @@ chrome.storage.onChanged.addListener((ch, area) => {
 async function restartAll(on) {
   askCache.clear();
   askBusy.clear();
+  askRevision.clear();
+  rescanPending.clear();
   resolving.clear();
   seenStreams.clear();
   try {
@@ -1999,6 +2057,8 @@ const resolving = new Map(); // tabId -> page being resolved
 // request per video is on its way at a time; failures are never kept.
 const askCache = new Map(); // page -> { at, value }
 const askBusy = new Map(); // page -> promise
+const askRevision = new Map();
+const rescanPending = new Set();
 const ASK_KEEP_MS = 10 * 60 * 1000;
 let askActive = 0;
 const askWaiters = [];
@@ -2016,56 +2076,70 @@ function videoPage(page) {
   return page;
 }
 
-async function askApp(page, referer, startApp = false) {
-  const key = videoPage(page);
+async function askApp(page, referer, startApp = false, refresh = false) {
+  const canonical = videoPage(page);
+  // Auto-prefetch and player selection for the same YouTube page share one job.
+  if (isYoutube(canonical) && referer && videoPage(referer) === canonical) referer = undefined;
+  const key = canonical + "\n" + (referer || "");
   const hit = askCache.get(key);
-  if (hit && Date.now() - hit.at < ASK_KEEP_MS) return hit.value;
-  if (askBusy.has(key)) return askBusy.get(key);
+  if (!refresh && hit && Date.now() - hit.at < ASK_KEEP_MS) return hit.value;
+  const revision = refresh ? (askRevision.get(key) || 0) + 1 : askRevision.get(key) || 0;
+  if (refresh) { askRevision.set(key, revision); askCache.delete(key); }
+  const busyKey = key + "\n" + revision;
+  if (askBusy.has(busyKey)) return askBusy.get(busyKey);
   const run = (async () => {
     // at most a few at a time: the mouse resting on many videos one after the other
     // must not start a crowd of look-ups
-    while (askActive >= 4) await new Promise((r) => askWaiters.push(r));
+    while (askActive >= 4) await new Promise((r) => {
+      // Explicitly selected players get ahead of speculative background scans.
+      if (startApp || refresh) askWaiters.unshift(r); else askWaiters.push(r);
+    });
     askActive++;
     let value;
     try {
       try {
-        value = await askAppNow(key, referer, startApp);
+        value = await askAppNow(canonical, referer, startApp, refresh);
       } catch (e) {
-        // a slow or dropped answer: once more, at once (the program keeps what it already read)
-        if (!(await appAlive())) throw e;
-        value = await askAppNow(key, referer, startApp);
+        // A timed-out caller must not launch a duplicate slow extraction.
+        throw e;
       }
     } finally {
       askActive--;
       const next = askWaiters.shift();
       if (next) next();
     }
-    if (value.resolved && value.resolved.options.length) {
+    if ((askRevision.get(key) || 0) === revision && value.resolved && value.resolved.options.length) {
       askCache.set(key, { at: Date.now(), value });
       while (askCache.size > 120) askCache.delete(askCache.keys().next().value);
     }
     return value;
-  })().finally(() => askBusy.delete(key));
-  askBusy.set(key, run);
+  })().finally(() => askBusy.delete(busyKey));
+  askBusy.set(busyKey, run);
   return run;
 }
 
-async function askAppNow(page, referer, startApp = false) {
+async function askAppNow(page, referer, startApp = false, refresh = false) {
   const { port } = await getOpts();
-  const r = await fetchWithTimeout(
-    apiUrl(port, "/resolve"),
-    {
-      startApp,
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-SwiftGet": "1" },
-      body: JSON.stringify({ url: page, cookieList: await cookieList(referer || page), referer: referer || null }),
-    },
-    60000
-  );
-  const data = await r.json();
-  return data.ok
-    ? { resolved: { title: data.title, site: data.site, options: data.options, subtitles: data.subtitles || [] } }
-    : { resolveError: data.error || "unknown error" };
+  const request = {
+    startApp,
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-SwiftGet": "1" },
+    body: JSON.stringify({ url: page, cookieList: await cookieList(page), referer: referer || null, refresh }),
+  };
+  // Compatibility during desktop upgrade: old 1.1.2 returned HTTP 429 if
+  // the fourth lookup arrived. Back off rather than exposing its busy message.
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const r = await fetchWithTimeout(apiUrl(port, "/resolve"), request, 60000);
+    if (r.status === 429) {
+      if (attempt < 3) { await new Promise(resolve => setTimeout(resolve, 350 * (attempt + 1))); continue; }
+      return { resolveError: "Video lookup is queued. Reload the selected player's qualities." };
+    }
+    const data = await r.json();
+    return r.ok && data.ok
+      ? { resolved: { title: data.title, site: data.site, options: data.options, subtitles: data.subtitles || [] } }
+      : { resolveError: data.error || "unknown error" };
+  }
+  return {resolveError:"Video lookup timed out."};
 }
 
 async function patchYt(tabId, videoId, change) {
@@ -2077,26 +2151,27 @@ async function patchYt(tabId, videoId, change) {
   pushToTab(tabId);
 }
 
-async function resolveYoutube(tabId, pageUrl) {
+async function resolveYoutube(tabId, pageUrl, refresh = false) {
+  const epoch = epochOf(tabId);
   const videoId = videoIdOf(pageUrl);
   if (!videoId || !/(^|\.)youtube\.com$/i.test(new URL(pageUrl).hostname)) return;
   const key = `yt_${tabId}`;
   const state = (await chrome.storage.session.get(key))[key];
-  if (state && state.videoId === videoId && (state.resolved || state.resolveError)) return;
+  if (!refresh && state && state.videoId === videoId && (state.resolved || (state.resolveError && Date.now() - (state.errorAt || 0) < 10000))) return;
   if (resolving.get(tabId) === videoId) return;
   resolving.set(tabId, videoId);
   await patchYt(tabId, videoId, { resolving: true, resolveError: null });
   let change;
   try {
-    change = await askApp(`https://www.youtube.com/watch?v=${videoId}`);
+    change = await askApp(`https://www.youtube.com/watch?v=${videoId}`, undefined, false, refresh);
   } catch (e) {
     change = { resolveError: (await appAlive()) ? String((e && e.message) || e) : "MediaLab Downloader is not running" };
   } finally {
-    if (resolving.get(tabId) === videoId) resolving.delete(tabId);
+    if (epoch === epochOf(tabId) && resolving.get(tabId) === videoId) resolving.delete(tabId);
   }
   // the user may have moved on to another video meanwhile
   const now = await chrome.tabs.get(tabId).catch(() => null);
-  if (now && videoIdOf(now.url) === videoId) await patchYt(tabId, videoId, { resolving: false, ...change });
+  if (epoch === epochOf(tabId) && now && videoIdOf(now.url) === videoId) await patchYt(tabId, videoId, { resolving: false, ...change, errorAt: change.resolveError ? Date.now() : 0 });
 }
 
 /**
@@ -2105,27 +2180,29 @@ async function resolveYoutube(tabId, pageUrl) {
  * Instagram, TikTok, X, Vimeo, Dailymotion and ~1800 more sites.
  */
 async function resolvePage(tabId, page, embedded = false) {
+  const epoch = epochOf(tabId);
   // YouTube's own pages have their own way (resolveYoutube); a YouTube
   // player embedded in another site goes this way
   if (!page || !/^https?:/i.test(page) || (isYoutube(page) && !embedded)) return;
   const key = `res_${tabId}`;
   const state = (await chrome.storage.session.get(key))[key];
-  if (state && state.page === page && (state.resolved || state.resolving || state.resolveError)) return;
+  if (state && state.page === page && (state.resolved || state.resolving || (state.resolveError && Date.now() - (state.errorAt || 0) < 10000))) return;
   if (resolving.get(tabId) === page) return;
   resolving.set(tabId, page);
   await chrome.storage.session.set({ [key]: { page, resolving: true } });
   pushToTab(tabId);
   let change;
   try {
-    change = await askApp(page);
+    const refresh = rescanPending.delete(tabId);
+    change = await askApp(page, undefined, false, refresh);
   } catch (e) {
     change = { resolveError: (await appAlive()) ? String((e && e.message) || e) : "MediaLab Downloader is not running" };
   } finally {
-    if (resolving.get(tabId) === page) resolving.delete(tabId);
+    if (epoch === epochOf(tabId) && resolving.get(tabId) === page) resolving.delete(tabId);
   }
   const now = (await chrome.storage.session.get(key))[key];
-  if (now && now.page === page) {
-    await chrome.storage.session.set({ [key]: { page, resolving: false, ...change } });
+  if (epoch === epochOf(tabId) && now && now.page === page) {
+    await chrome.storage.session.set({ [key]: { page, resolving: false, ...change, errorAt: change.resolveError ? Date.now() : 0 } });
     pushToTab(tabId);
   }
 }
@@ -2133,56 +2210,56 @@ async function resolvePage(tabId, page, embedded = false) {
 /** The bubble of a video that is not the page's main one was clicked. */
 async function resolveOneVideo(msg, tab) {
   const r = await resolveOneVideoRaw(msg, tab);
-  if (r && r.items) r.items = wantedOnly(r.items);
+  if (r && r.items) {
+    r.items = wantedOnly(r.items);
+    if (!r.items.some(i => !i.disabled)) return { error: "No usable MP4 or supported stream was found. Play the video, then reload its qualities." };
+  }
   return r;
 }
 
 async function resolveOneVideoRaw(msg, tab) {
+  const frameId = Number(msg.frameId) || 0;
+  const ownPage = msg.page || msg.frameUrl || "";
+  const scoped = (list) => {
+    const candidates = list.filter((i) => !i.disabled && !i.yt && (i.frameId || 0) === frameId);
+    const tokens = tokensOfUrl(ownPage || msg.src);
+    const hits = candidates.filter((i) => (msg.src && i.url === msg.src) || (msg.metaId && i.metaId === msg.metaId) || tokens.some((t) => tokensOfUrl(i.url || i.resolve).includes(t)));
+    if (hits.length) { const families = new Set(hits.map((i) => i.family)); return candidates.filter((i) => families.has(i.family) || hits.includes(i)); }
+    const families = new Set(candidates.map((i) => i.family || i.url || i.resolve));
+    return !msg.hover && !msg.feed && families.size === 1 ? candidates : [];
+  };
   if (isTelegramStream(msg.src) || isTelegramStream(msg.resolve)) return { error: telegramText() };
   // a DASH stream of the page: its own qualities
   if (msg.resolve && /^https?:/i.test(msg.resolve)) {
     try {
       // the user asked (a player's own menu): a closed program is opened
-      const r = await askApp(msg.resolve, tab && tab.url, true);
+      const r = await askApp(msg.resolve, msg.frameUrl || (tab && tab.url), msg.startApp !== false, !!msg.refresh);
       if (r.resolved && r.resolved.options.length) return { items: optionItems(r.resolved, msg.resolve) };
       return { error: r.resolveError || "Can't get this video" };
     } catch (e) {
       return { error: (await appAlive()) ? String((e && e.message) || e) : "MediaLab Downloader is not running" };
     }
   }
-  // a player in a frame (Dailymotion, news sites...): what was found for the
-  // whole page (its qualities, its streams) is what this player plays
-  if (msg.frame && tab) {
-    if (!msg.page && !isYoutube(tab.url)) {
-      await resolvePage(tab.id, tab.url).catch(() => {});
-      // it may have been started already (the player was seen): wait for it
-      for (let i = 0; i < 180; i++) {
-        const { res } = await readTab(tab.id);
-        if (!res || !res.resolving) break;
-        await new Promise((r) => setTimeout(r, 500));
-      }
-    }
-    const found = (await itemsForTab(tab.id)).filter((i) => !i.disabled);
-    if (found.length) return { items: found };
-  }
   const items = [];
+  if (tab && (msg.frame || !isYoutube(tab.url || ""))) {
+    const found = scoped(await itemsForTab(tab.id, 0));
+    if (found.length && !msg.refresh) return { items: found };
+  }
   if (msg.feed && !msg.page) {
-    // Facebook feed and no link next to this video: the page's own streams,
-    // else how to get the video's own page
-    const found = tab ? (await itemsForTab(tab.id)).filter((i) => !i.disabled && !i.yt) : [];
+    const found = tab ? scoped(await itemsForTab(tab.id)) : [];
     if (found.length) return { items: found };
-    return { error: "Open the video first (click the time next to the name above the video), then press the button again." };
+    return { error: "Open the video first, then press the button again." };
   }
   // a hover preview's own file is a short low-quality clip: never offered for a video whose
   // page / link is known
   if (msg.src && /^https?:/i.test(msg.src) && !msg.page) {
     items.push({ label: "Video file", sub: msg.src, url: msg.src, ext: (/\.(\w{2,4})(\?|$)/.exec(msg.src) || [])[1] || "mp4" });
   }
-  const page = msg.page || (msg.hover || (msg.src && !msg.frame) ? "" : tab && tab.url);
+  const page = msg.page || (msg.frame ? msg.frameUrl : msg.hover || msg.src ? "" : tab && tab.url);
   let problem = "";
   if (page && /^https?:/i.test(page)) {
     try {
-      const r = await askApp(page);
+      const r = await askApp(page, msg.frameUrl || (tab && tab.url), msg.startApp !== false, !!msg.refresh);
       if (r.resolved && r.resolved.options.length) items.unshift(...optionItems(r.resolved, page));
       else problem = r.resolveError || "Can't get this video";
     } catch (e) {
@@ -2191,6 +2268,7 @@ async function resolveOneVideoRaw(msg, tab) {
     }
   }
   if (items.length) return { items };
+  if (isDrm(problem)) return { error: drmText(), drm: true };
   // the page is nothing the app knows (a player of its own): the streams the player opened are
   // this video. For a video the mouse is on only the streams opened since the mouse came to it
   // count (the others are other videos); its preview takes a moment to start, so wait for it.
@@ -2199,7 +2277,7 @@ async function resolveOneVideoRaw(msg, tab) {
     const wait = msg.hover ? 7000 : 1500;
     const until = Date.now() + wait;
     for (;;) {
-      const found = (await itemsForTab(tab.id, msg.hover ? since : 0)).filter((i) => !i.disabled && !i.yt);
+      const found = scoped(await itemsForTab(tab.id, msg.hover ? since : 0));
       if (found.length) return { items: found };
       if (Date.now() >= until) break;
       await new Promise((r) => setTimeout(r, 350));
@@ -2216,6 +2294,11 @@ async function resolveOneVideoRaw(msg, tab) {
 
 chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
   try {
+    if (info.status === "loading") {
+      await chrome.storage.session.remove(`dismissed_${tabId}`);
+      await clearTab(tabId, false);
+      return;
+    }
     if (!info.url) return;
     const ytKey = `yt_${tabId}`;
     const { [ytKey]: yt } = await chrome.storage.session.get(ytKey);
@@ -2224,13 +2307,15 @@ chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
     seenStreams.delete(tabId);
     const resKey = `res_${tabId}`;
     const { [resKey]: res } = await chrome.storage.session.get(resKey);
-    if (info.status === "loading" || yt || res) await clearTab(tabId, true);
+    await clearTab(tabId, false);
     if (newId && isYoutube(info.url)) resolveYoutube(tabId, info.url).catch(() => {});
   } catch {}
 });
 chrome.tabs.onRemoved.addListener((tabId) => {
+  tabEpoch.set(tabId, epochOf(tabId) + 1);
+  resolving.delete(tabId);
   seenStreams.delete(tabId);
-  Promise.resolve(chrome.storage.session.remove([`media_${tabId}`, `yt_${tabId}`, `res_${tabId}`, metaKey(tabId)])).catch(() => {});
+  Promise.resolve(chrome.storage.session.remove([`media_${tabId}`, `yt_${tabId}`, `res_${tabId}`, metaKey(tabId), `dismissed_${tabId}`])).catch(() => {});
 });
 
 // ---------------------------------------------------------------- 4. context menu
@@ -2238,7 +2323,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 function makeMenus() {
   const quietErr = () => void (chrome.runtime && chrome.runtime.lastError);
   try {
-    chrome.contextMenus.removeAll(() => {
+    const createMenus = () => {
       quietErr();
       chrome.contextMenus.create({ id: "swiftget-link", title: "Download with MediaLab Downloader", contexts: ["link"] }, quietErr);
       chrome.contextMenus.create({
@@ -2261,7 +2346,12 @@ function makeMenus() {
         title: "Download selected links with MediaLab Downloader",
         contexts: ["selection"],
       }, quietErr);
-    });
+    };
+    const ids = ["swiftget-link","swiftget-media","swiftget-video","swiftget-all","swiftget-selected"];
+    if (typeof chrome.contextMenus.remove !== "function") chrome.contextMenus.removeAll(createMenus);
+    else Promise.all(ids.map(id => new Promise(resolve => {
+      chrome.contextMenus.remove(id, () => { quietErr(); resolve(); });
+    }))).then(createMenus);
   } catch {}
 }
 chrome.runtime.onInstalled.addListener(makeMenus);
@@ -2323,7 +2413,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     case "swiftget-download": {
       const item = msg.item || {};
       // a video inside a frame (embedded player): that frame's page
-      const referrer = sender.frameId && msg.referrer ? msg.referrer : sender.tab ? sender.tab.url : msg.referrer;
+      const referrer = item.referrer || (sender.frameId && msg.referrer ? msg.referrer : sender.tab ? sender.tab.url : msg.referrer);
       // a part only from the "✂ Part" tab (the whole video never carries one)
       const clip = msg.part ? partOf(msg.clip) : null;
       if (msg.part && !clip) return reply(Promise.reject(new Error("the part is not right")), sendResponse);
@@ -2341,6 +2431,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         .then((d) => sendResponse({ ok: true, count: d.count, note: d.note || "" }))
         .catch((e) => sendResponse({ ok: false, error: String((e && e.message) || e) }));
       return true;
+    case "ml-raw-status":
+      sendResponse({ready: !!globalThis.MediaLabRaw?.ready?.(), count: globalThis.MediaLabRaw?.count?.(Number(msg.tabId)) || 0});
+      return false;
     case "swiftget-get-media":
       itemsForTab(msg.tabId).then(sendResponse).catch(() => sendResponse([]));
       return true;
@@ -2358,8 +2451,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     case "swiftget-clear-tab": {
       // the popup's "start again": what was caught on this page is forgotten (the page is not reloaded)
       const tabId = Number(msg.tabId);
+      rescanPending.add(tabId);
       clearTab(tabId, false)
-        .then(() => chrome.tabs.sendMessage(tabId, { type: "swiftget-reset" }).catch(() => {}))
+        .then(async () => {
+          await globalThis.MediaLabRaw?.rescan?.(tabId);
+          const tab = await chrome.tabs.get(tabId).catch(() => null);
+          if (tab && isYoutube(tab.url) && videoIdOf(tab.url)) { rescanPending.delete(tabId); resolveYoutube(tabId, tab.url, true).catch(() => {}); }
+          await chrome.tabs.sendMessage(tabId, { type: "swiftget-reset" }).catch(() => {});
+        })
         .then(() => sendResponse({ ok: true }))
         .catch(() => sendResponse({ ok: false }));
       return true;
@@ -2377,6 +2476,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       previewRules(String(msg.url || ""), String(msg.referrer || ""))
         .then(() => sendResponse({ ok: true }))
         .catch((e) => sendResponse({ ok: false, error: String((e && e.message) || e) }));
+      return true;
+    }
+    case "swiftget-dismiss-panel": {
+      if (!sender.tab) return false;
+      const id = sender.tab.id;
+      chrome.storage.session.set({ [`dismissed_${id}`]: true }).then(() => chrome.tabs.sendMessage(id, { type: "swiftget-dismiss-panel" }).catch(() => {}));
+      sendResponse({ ok: true });
+      return false;
+    }
+    case "swiftget-panel-dismissed": {
+      if (!sender.tab) { sendResponse(false); return false; }
+      const k = `dismissed_${sender.tab.id}`;
+      chrome.storage.session.get(k).then((v) => sendResponse(!!v[k])).catch(() => sendResponse(false));
       return true;
     }
     case "swiftget-forget-video": {
@@ -2410,6 +2522,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const keys = Array.isArray(msg.keys) ? msg.keys.map((k) => String(k).toLowerCase()).slice(0, 12) : [];
       const entry = {
         id: String(msg.id || ""),
+        frameId: sender.frameId || 0,
         t: Number(msg.t) || Date.now(),
         title: String(msg.title || ""),
         thumb: String(msg.thumb || ""),
@@ -2422,8 +2535,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       changeMetas(sender.tab.id, (list) => {
         const same =
           (entry.id && list.find((x) => x.id === entry.id)) ||
-          (keys.length && list.find((x) => x.keys && x.keys.some((k) => keys.includes(k)))) ||
-          (entry.href && list.find((x) => x.href === entry.href));
+          (keys.length && list.find((x) => x.frameId === entry.frameId && x.keys && x.keys.some((k) => keys.includes(k)))) ||
+          (entry.href && list.find((x) => x.frameId === entry.frameId && x.href === entry.href));
         if (same) {
           if (entry.title) same.title = entry.title;
           if (entry.thumb && (!same.thumb || /^data:/i.test(same.thumb))) same.thumb = entry.thumb;
@@ -2500,7 +2613,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg.meta && typeof msg.meta === "object" && (msg.meta.title || msg.meta.thumb)) {
         const id = `sm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         const keys = [...new Set([...(Array.isArray(msg.meta.keys) ? msg.meta.keys : []), ...tokensOfUrl(u)])].slice(0, 12);
-        meta = { id, t: Date.now(), title: String(msg.meta.title || ""), thumb: String(msg.meta.thumb || ""), href: String(msg.meta.href || ""), keys, frames: [] };
+        meta = { id, frameId: sender.frameId || 0, t: Date.now(), title: String(msg.meta.title || ""), thumb: String(msg.meta.thumb || ""), href: String(msg.meta.href || ""), keys, frames: [] };
         changeMetas(sender.tab.id, (list) => {
           const same = keys.length && list.find((x) => x.keys && x.keys.some((k) => keys.includes(k)));
           if (same) {
@@ -2516,8 +2629,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       addMedia(
         sender.tab.id,
         /\.mpd(\?|#|$)/i.test(u)
-          ? { url: u, type: "DASH stream", size: 0, ext: "mp4", dash: true, ...(meta ? { meta } : {}) }
-          : { url: u, type: "HLS stream", size: 0, ext: "ts", ...(meta ? { meta } : {}) }
+          ? { url: u, type: "DASH stream", size: 0, ext: "mp4", dash: true, frameId: sender.frameId || 0, referrer: sender.url || "", ...(meta ? { meta } : {}) }
+          : { url: u, type: "HLS stream", size: 0, ext: "ts", frameId: sender.frameId || 0, referrer: sender.url || "", ...(meta ? { meta } : {}) }
       ).catch(() => {});
       return false;
     }
@@ -2531,7 +2644,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg.meta && typeof msg.meta === "object" && (msg.meta.title || msg.meta.thumb)) {
         const id = `dm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         const keys = [...new Set([...(Array.isArray(msg.meta.keys) ? msg.meta.keys : []), ...tokensOfUrl(u)])].slice(0, 12);
-        meta = { id, t: Date.now(), title: String(msg.meta.title || ""), thumb: String(msg.meta.thumb || ""), href: String(msg.meta.href || ""), keys, hover: !!msg.meta.hover, frames: [] };
+        meta = { id, frameId: sender.frameId || 0, t: Date.now(), title: String(msg.meta.title || ""), thumb: String(msg.meta.thumb || ""), href: String(msg.meta.href || ""), keys, hover: !!msg.meta.hover, frames: [] };
         changeMetas(sender.tab.id, (list) => {
           const same = keys.length && list.find((x) => x.keys && x.keys.some((k) => keys.includes(k)));
           if (same) {
@@ -2548,8 +2661,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       addMedia(sender.tab.id, {
         url: u,
         type: isAud ? `audio/${ext === "mp3" ? "mpeg" : ext}` : `video/${ext}`,
-        size: 0,
+        size: Number(msg.size) || 0,
         ext,
+        frameId: sender.frameId || 0,
+        referrer: sender.url || "",
         ...(meta ? { meta } : {}),
       }).catch(() => {});
       return false;
@@ -2564,15 +2679,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (!sender.tab) return false;
       getOpts().then((o) => {
         if (!o.enabled) return;
-        if (isYoutube(sender.tab.url)) resolveYoutube(sender.tab.id, sender.tab.url).catch(() => {});
+        if (isYoutube(sender.tab.url) && !msg.frame) resolveYoutube(sender.tab.id, sender.tab.url).catch(() => {});
         // a Facebook feed: its address is no video (the video's own post
         // link is looked up when its button is clicked)
-        else if (!msg.feed) resolvePage(sender.tab.id, msg.page || sender.tab.url, !!msg.frame).catch(() => {});
+        else if (!msg.feed && !msg.frame) resolvePage(sender.tab.id, msg.page || (msg.frame ? sender.url : sender.tab.url), !!msg.frame).catch(() => {});
       }).catch(() => {});
       return false;
     case "swiftget-resolve-video":
       // one of several videos on the page: its own file, or its own link
-      resolveOneVideo(msg, sender.tab).then(sendResponse).catch((e) => sendResponse({ error: String((e && e.message) || e) }));
+      Promise.resolve(sender.tab || (Number.isInteger(msg.tabId) ? chrome.tabs.get(msg.tabId).catch(() => null) : null)).then((tab) => resolveOneVideo({ ...msg, frameId: sender.frameId || msg.frameId || 0, frameUrl: sender.frameId ? sender.url : msg.referrer || "", }, tab)).then(sendResponse).catch((e) => sendResponse({ error: String((e && e.message) || e) }));
       return true;
     case "swiftget-link-rules":
       // what a click on a file link in the page should do (decided in the
@@ -2641,3 +2756,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return false;
   }
 });
+
+// Private module bridge, never an externally connectable message/API.
+globalThis.MediaLabDesktopBridge = {
+  async send(args, media, meta) {
+    const req = globalThis.MediaLabRawBridge?.requestFor(args, media, meta);
+    if (!req) return false;
+    const opts = await getOpts();
+    if (!opts.enabled) throw new Error("MediaLab Downloader is paused");
+    const tab = await chrome.tabs.get(meta.tab_id).catch(() => null);
+    req.store = await storeOf(tab);
+    await sendToApp(req);
+    return true;
+  },
+  badge(tabId) { return pushToTab(tabId); },
+  enabled() { return enabledNow; }
+};

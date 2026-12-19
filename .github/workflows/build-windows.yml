@@ -22,6 +22,10 @@ jobs:
       OPENH264_COMMIT: 652bdb7719f30b52b08e506645a7322ff1b2cc6f
     steps:
       - uses: actions/checkout@v4
+        id: ffmpeg-checkout
+        continue-on-error: true
+      - uses: actions/checkout@v4
+        if: steps.ffmpeg-checkout.outcome == 'failure'
       - name: Install cross-build tools
         shell: bash
         run: |
@@ -31,31 +35,36 @@ jobs:
             'http://mirrors.edge.kernel.org/ubuntu/' \
             'http://archive.ubuntu.com/ubuntu/' | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
           sudo sed -i 's|http://security.ubuntu.com/ubuntu|http://azure.archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true
-          sudo apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=5 update -y
-          sudo apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=5 install -y --fix-missing \
+          retry() { local i; for i in 1 2 3 4 5; do "$@" && return 0; sleep $((i*4)); done; return 1; }
+          retry sudo apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=5 update -y
+          retry sudo apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=5 install -y --fix-missing \
             gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix mingw-w64-x86-64-dev binutils-mingw-w64-x86-64 nasm pkg-config make
       - name: Fetch pinned sources
         shell: bash
         run: |
           set -euo pipefail
-          retry_clone() {
-            local tag="$1" url="$2" dir="$3"
-            for attempt in 1 2 3 4 5; do
-              rm -rf "$dir"
-              if git -c http.version=HTTP/1.1 clone -q --depth 1 --branch "$tag" "$url" "$dir"; then
-                return 0
-              fi
-              echo "Clone $url failed (attempt $attempt/5), retrying..."
-              sleep $((attempt * 5))
+          clone_retry() {
+            local tag="$1" url="$2" dest="$3" i
+            for i in 1 2 3 4 5; do
+              rm -rf "$dest"
+              git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 clone -q --depth 1 --branch "$tag" "$url" "$dest" && return 0
+              sleep $((i*5))
             done
             return 1
           }
-          retry_clone "$FFMPEG_TAG" https://github.com/FFmpeg/FFmpeg ffmpeg-src
+          clone_retry "$FFMPEG_TAG" https://github.com/FFmpeg/FFmpeg ffmpeg-src
           test "$(git -C ffmpeg-src rev-parse HEAD)" = "$FFMPEG_COMMIT"
-          curl -sSfL --retry 5 --retry-delay 5 --retry-all-errors -o lame.tar.gz "$LAME_URL"
-          echo "$LAME_SHA256  lame.tar.gz" | sha256sum -c -
+          verified=0
+          for i in 1 2 3; do
+            rm -f lame.tar.gz
+            if curl -sSfL --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 30 --max-time 180 -o lame.tar.gz "$LAME_URL" && echo "$LAME_SHA256  lame.tar.gz" | sha256sum -c -; then
+              verified=1; break
+            fi
+            sleep $((i*5))
+          done
+          test "$verified" = 1
           tar xzf lame.tar.gz
-          retry_clone "$OPENH264_TAG" https://github.com/cisco/openh264 openh264-src
+          clone_retry "$OPENH264_TAG" https://github.com/cisco/openh264 openh264-src
           test "$(git -C openh264-src rev-parse HEAD)" = "$OPENH264_COMMIT"
       - name: Build FFmpeg (must succeed)
         shell: bash
@@ -80,20 +89,46 @@ jobs:
     timeout-minutes: 75
     steps:
       - name: Checkout source
+        id: checkout
+        continue-on-error: true
+        uses: actions/checkout@v4
+      - name: Retry source checkout
+        if: steps.checkout.outcome == 'failure'
         uses: actions/checkout@v4
 
       - name: Install Rust
+        id: rust
+        continue-on-error: true
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Retry Rust toolchain setup
+        if: steps.rust.outcome == 'failure'
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
 
       - name: Set up Python
+        id: python
+        continue-on-error: true
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Retry Python setup
+        if: steps.python.outcome == 'failure'
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
       - name: Install signing helper
-        run: python -m pip install --disable-pip-version-check cryptography
+        shell: pwsh
+        run: |
+          for ($i=1; $i -le 5; $i++) {
+            python -m pip install --disable-pip-version-check --retries 8 --timeout 60 cryptography
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($i -eq 5) { throw 'Signing dependency installation failed' }
+            Start-Sleep -Seconds ($i*5)
+          }
 
       - name: Validate update signing key and derive public key
         shell: pwsh
@@ -116,6 +151,14 @@ jobs:
           '@ | python -
 
       - name: Download FFmpeg artifact
+        id: ffmpeg-download
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: medialab-slim-ffmpeg
+          path: ffmpeg-out
+      - name: Retry FFmpeg artifact download
+        if: steps.ffmpeg-download.outcome == 'failure'
         uses: actions/download-artifact@v4
         with:
           name: medialab-slim-ffmpeg
@@ -131,17 +174,41 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
 
+      - name: Test browser extension
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-ChildItem extension/test/*.js | ForEach-Object {
+            node $_.FullName
+            if ($LASTEXITCODE -ne 0) { throw "Extension test failed: $($_.Name)" }
+          }
+
       - name: Build application and browser host
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $env:MEDIALAB_UPDATE_REPO = $env:GITHUB_REPOSITORY
-          cargo build --release --locked --target x86_64-pc-windows-msvc
+          $env:CARGO_NET_RETRY = '8'
+          $env:CARGO_HTTP_TIMEOUT = '120'
+          $env:CARGO_HTTP_MULTIPLEXING = 'false'
+          for ($i=1; $i -le 5; $i++) {
+            cargo fetch --locked --target x86_64-pc-windows-msvc
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($i -eq 5) { throw 'Cargo dependency fetch failed' }
+            Start-Sleep -Seconds ($i*5)
+          }
+          cargo build --offline --release --locked --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { throw "Cargo build failed: $LASTEXITCODE" }
 
       - name: Install Inno Setup
         shell: pwsh
-        run: choco install innosetup --yes --no-progress
+        run: |
+          for ($i=1; $i -le 5; $i++) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 3010) { exit 0 }
+            if ($i -eq 5) { throw 'Inno Setup installation failed' }
+            Start-Sleep -Seconds ($i*5)
+          }
 
       - name: Prepare installer files
         shell: pwsh
@@ -152,6 +219,7 @@ jobs:
           Copy-Item 'target\x86_64-pc-windows-msvc\release\MediaLabDownloader.exe' $stage
           Copy-Item 'target\x86_64-pc-windows-msvc\release\medialab-host.exe' $stage
           Copy-Item ffmpeg-out/* $stage/tools/ -Force
+          & ./tools/stage-media-tools.ps1 -Destination "$stage\tools" -Cache "$env:GITHUB_WORKSPACE\build-cache\media-tools"
           Copy-Item 'THIRD-PARTY-NOTICES.txt' $stage
           Set-Content -Path "$stage\LICENSE.txt" -Value 'See THIRD-PARTY-NOTICES.txt and the source repository for license information.' -Encoding UTF8
           Copy-Item 'extension\*' "$stage\extension" -Recurse -Force
@@ -211,13 +279,16 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = "v$env:MEDIALAB_VERSION"
-          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag 'dist/MediaLab-Downloader-Setup.exe' 'dist/version.json' --repo $env:GITHUB_REPOSITORY --clobber
-            if ($LASTEXITCODE -ne 0) { throw 'Could not update release assets' }
-          } else {
-            gh release create $tag 'dist/MediaLab-Downloader-Setup.exe' 'dist/version.json' --repo $env:GITHUB_REPOSITORY --title "MediaLab Downloader $tag" --generate-notes
-            if ($LASTEXITCODE -ne 0) { throw 'Could not create GitHub Release' }
+          for ($i=1; $i -le 5; $i++) {
+            gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+            if ($LASTEXITCODE -eq 0) {
+              gh release upload $tag 'dist/MediaLab-Downloader-Setup.exe' 'dist/version.json' --repo $env:GITHUB_REPOSITORY --clobber
+            } else {
+              gh release create $tag 'dist/MediaLab-Downloader-Setup.exe' 'dist/version.json' --repo $env:GITHUB_REPOSITORY --title "MediaLab Downloader $tag" --generate-notes
+            }
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($i -eq 5) { throw 'Could not publish release assets' }
+            Start-Sleep -Seconds ($i*5)
           }
 
       - name: Upload installer artifact
