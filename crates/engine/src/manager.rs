@@ -3089,6 +3089,7 @@ fn view_of(e: &Entry, with_parts: bool) -> DownloadView {
         headers: e.rec.headers.clone(),
         parent_page: e.rec.source_page.clone().or_else(|| e.rec.headers.referer.clone()),
         queue_pos: e.rec.queue_pos,
+        source_page: e.rec.source_page.clone(),
         source_key: e.rec.source_key.clone(),
         step: Step::from_code(e.progress.step.load(Ordering::Relaxed))
             .filter(|_| status.is_running())
