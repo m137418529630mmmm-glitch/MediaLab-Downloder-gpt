@@ -119,6 +119,7 @@ const EXTENSION_FILES: &[(&str, &[u8])] = &[
     ("icons/icon32.png", include_bytes!("../../../extension/icons/icon32.png")),
     ("icons/icon48.png", include_bytes!("../../../extension/icons/icon48.png")),
     ("icons/icon128.png", include_bytes!("../../../extension/icons/icon128.png")),
+    ("sw.js", include_bytes!("../../../extension/sw.js")),
 ];
 const MANIFEST: &[u8] = include_bytes!("../../../extension/manifest.json");
 const MANIFEST_FIREFOX: &[u8] = include_bytes!("../../../extension/manifest.firefox.json");
@@ -160,15 +161,52 @@ pub(crate) fn put_extension(dir: &Path, firefox: bool) -> bool {
 
 /// At start: the add-in folders next to the program are complete and carry
 /// the key (an add-in loaded from them before gets the key at once).
+const VDH_DIRS: &[&str] = &[
+    "_locales",
+    "bitmaps",
+    "content",
+    "download_worker",
+    "factory",
+    "injected",
+    "service",
+];
+
+fn is_known_extension_entry(n: &str) -> bool {
+    n == "icons"
+        || n == "manifest.json"
+        || n == "token.json"
+        || VDH_DIRS.contains(&n)
+        || EXTENSION_FILES.iter().any(|(f, _)| *f == n)
+}
+
+fn copy_dir_if_missing(src: &Path, dst: &Path) {
+    let Ok(rd) = std::fs::read_dir(src) else { return };
+    let _ = std::fs::create_dir_all(dst);
+    for e in rd.flatten() {
+        let p = e.path();
+        let target = dst.join(e.file_name());
+        if p.is_dir() {
+            copy_dir_if_missing(&p, &target);
+        } else if !target.exists() {
+            let _ = std::fs::copy(&p, &target);
+        }
+    }
+}
+
+fn sync_vdh_dirs(from_ext: &Path, to_ext: &Path) {
+    for sub in VDH_DIRS {
+        let s = from_ext.join(sub);
+        if s.is_dir() {
+            copy_dir_if_missing(&s, &to_ext.join(sub));
+        }
+    }
+}
+
 fn clean_stale_extension_files(dir: &Path) {
     if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().to_string();
-            let known = n == "icons"
-                || n == "manifest.json"
-                || n == "token.json"
-                || EXTENSION_FILES.iter().any(|(f, _)| *f == n);
-            if !known {
+            if !is_known_extension_entry(&n) {
                 let p = e.path();
                 let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
             }
@@ -177,20 +215,23 @@ fn clean_stale_extension_files(dir: &Path) {
 }
 
 pub(crate) fn prepare_extension_folders() {
-    // Update BOTH the install folder and any existing data-folder copy (and remove stale files
-    // from older versions) so whichever folder the browser loaded from auto-reloads cleanly.
+    // Update BOTH the install folder and any existing data-folder copy (preserving VDH subdirs
+    // like _locales, service, injected, content, factory, download_worker, bitmaps).
     for firefox in [false, true] {
         let name = if firefox { "extension-firefox" } else { "extension" };
-        if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
-            let d = dir.join(name);
+        let install_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.join(name)));
+        if let Some(ref d) = install_dir {
             if d.is_dir() {
-                clean_stale_extension_files(&d);
+                clean_stale_extension_files(d);
             }
-            let _ = put_extension(&d, firefox);
+            let _ = put_extension(d, firefox);
         }
         let own = swiftget_engine::default_data_dir().join(name);
         if own.is_dir() {
             clean_stale_extension_files(&own);
+            if let Some(ref d) = install_dir {
+                sync_vdh_dirs(d, &own);
+            }
             let _ = put_extension(&own, firefox);
         }
     }
@@ -205,17 +246,7 @@ pub(crate) fn repair_extension() -> bool {
         for (name, firefox) in [("extension", false), ("extension-firefox", true)] {
             let d = dir.join(name);
             if d.is_dir() {
-                // what is not part of the add-in any more goes too
-                if let Ok(rd) = std::fs::read_dir(&d) {
-                    for e in rd.flatten() {
-                        let n = e.file_name().to_string_lossy().to_string();
-                        let known = n == "icons" || n == "manifest.json" || n == "token.json" || EXTENSION_FILES.iter().any(|(f, _)| *f == n);
-                        if !known {
-                            let p = e.path();
-                            let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
-                        }
-                    }
-                }
+                clean_stale_extension_files(&d);
                 ok &= put_extension(&d, firefox);
             }
         }
@@ -236,6 +267,9 @@ fn extension_dir(firefox: bool) -> Option<PathBuf> {
         return Some(next_to);
     }
     let own = swiftget_engine::default_data_dir().join(name);
+    if next_to.is_dir() {
+        sync_vdh_dirs(&next_to, &own);
+    }
     put_extension(&own, firefox).then_some(own)
 }
 
