@@ -1559,9 +1559,9 @@ async function clearTab(tabId, keepFresh = false) {
   }
   await chrome.storage.session.remove([key, `yt_${tabId}`, `res_${tabId}`]);
   if (keep.length) await chrome.storage.session.set({ [key]: keep });
-  chrome.action.setBadgeText({ tabId, text: "" }).catch(() => {});
+  Promise.resolve(chrome.action.setBadgeText({ tabId, text: "" })).catch(() => {});
   if (keep.length) pushToTab(tabId);
-  else chrome.tabs.sendMessage(tabId, { type: "swiftget-media", items: [] }).catch(() => {});
+  else Promise.resolve(chrome.tabs.sendMessage(tabId, { type: "swiftget-media", items: [] })).catch(() => {});
 }
 
 // ---------------------------------------------------------------- 2. media sniffer
@@ -1974,7 +1974,7 @@ async function sendPlaylist(url) {
 // The on / off switch: every tab shows it at once.
 chrome.storage.onChanged.addListener((ch, area) => {
   if (area !== "local" || !ch.enabled) return;
-  chrome.action.setBadgeText({ text: ch.enabled.newValue === false ? "off" : "" }).catch(() => {});
+  Promise.resolve(chrome.action.setBadgeText({ text: ch.enabled.newValue === false ? "off" : "" })).catch(() => {});
   restartAll(ch.enabled.newValue !== false).catch(() => {});
 });
 
@@ -1996,8 +1996,8 @@ async function restartAll(on) {
   const tabs = await chrome.tabs.query({}).catch(() => []);
   for (const t of tabs) {
     if (t.id == null) continue;
-    chrome.action.setBadgeText({ tabId: t.id, text: "" }).catch(() => {});
-    chrome.tabs.sendMessage(t.id, { type: "swiftget-reset" }).catch(() => {});
+    Promise.resolve(chrome.action.setBadgeText({ tabId: t.id, text: "" })).catch(() => {});
+    Promise.resolve(chrome.tabs.sendMessage(t.id, { type: "swiftget-reset" })).catch(() => {});
     if (on && t.url && isYoutube(t.url) && videoIdOf(t.url)) resolveYoutube(t.id, t.url).catch(() => {});
   }
 }
@@ -2309,7 +2309,7 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
     // find the qualities and open the panel on the page
     if (isYoutube(tab.url)) resolveYoutube(tab.id, tab.url);
     else resolvePage(tab.id, info.frameUrl && info.frameUrl !== tab.url ? tab.url : tab.url);
-    chrome.tabs.sendMessage(tab.id, { type: "swiftget-open-panel" }).catch(() => {});
+    Promise.resolve(chrome.tabs.sendMessage(tab.id, { type: "swiftget-open-panel" })).catch(() => {});
     pushToTab(tab.id);
     return;
   }

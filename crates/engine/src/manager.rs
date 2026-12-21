@@ -1534,6 +1534,18 @@ impl Manager {
                     if !cancel.is_cancelled()
                         && !e.is::<Cancelled>()
                         && http::is_link_gone(e)
+                        && relinks >= 1
+                        && self.has_source_page(id) =>
+                {
+                    // Direct HTTP/DASH got HTTP 403 even after refreshing links (e.g. YouTube SABR/PO token):
+                    // switch seamlessly to yt-dlp direct download + ffmpeg merge.
+                    self.update(id, |x| x.error = Some("switching to enhanced video engine...".into()));
+                    break self.run_ytdlp_fallback(id, cancel.clone()).await;
+                }
+                (Err(e), Some(p))
+                    if !cancel.is_cancelled()
+                        && !e.is::<Cancelled>()
+                        && http::is_link_gone(e)
                         && relinks < if p.bytes.load(Ordering::Relaxed) > 0 { 6 } else { 2 } =>
                 {
                     let now = p.bytes.load(Ordering::Relaxed);
@@ -1692,6 +1704,42 @@ impl Manager {
             }
         }
         self.pump();
+    }
+
+    fn has_source_page(&self, id: DownloadId) -> bool {
+        let inner = self.inner.lock_ok();
+        inner.entries.get(&id).is_some_and(|e| e.rec.source_page.is_some())
+    }
+
+    async fn run_ytdlp_fallback(self: &Arc<Self>, id: DownloadId, cancel: CancellationToken) -> anyhow::Result<()> {
+        let (rec, progress) = {
+            let inner = self.inner.lock_ok();
+            let e = inner.entries.get(&id).ok_or_else(|| anyhow!("download was removed"))?;
+            (e.rec.clone(), e.progress.clone())
+        };
+        let page = rec.source_page.clone().ok_or_else(|| anyhow!("no source page for yt-dlp fallback"))?;
+        crate::tools::restore_ffmpeg(&self.client()).await;
+        self.update(id, |x| {
+            x.status = Status::Downloading;
+            x.error = None;
+        });
+        let key = rec.source_key.clone();
+        let referer = rec.headers.referer.clone();
+        let part = rec.part_path();
+        let p2 = progress.clone();
+        let c2 = cancel.clone();
+        let mgr = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            ytdlp::download_fallback(&page, key.as_deref(), referer.as_deref(), &part, &p2, &c2, &|tot| {
+                mgr.update(id, |x| {
+                    if x.total_size.unwrap_or(0) < tot {
+                        x.total_size = Some(tot);
+                    }
+                });
+            })
+        })
+        .await??;
+        self.finish_file(id, &rec, &progress, &cancel).await
     }
 
     /// It can go on from where it stopped (a later try keeps what it has).
@@ -1922,14 +1970,16 @@ impl Manager {
             made?;
             std::fs::rename(&tmp, &part)?;
         }
-        if rec.kind == DownloadKind::Hls && filename::extension(&rec.file_name) == "ts" && mux::find_ffmpeg().is_some() {
+        if rec.kind == DownloadKind::Hls && matches!(filename::extension(&rec.file_name).as_str(), "ts" | "m3u8") {
+            // ffmpeg missing: restore it FIRST before checking availability
+            crate::tools::restore_ffmpeg(&self.client()).await;
+        }
+        if rec.kind == DownloadKind::Hls && matches!(filename::extension(&rec.file_name).as_str(), "ts" | "m3u8") && mux::find_ffmpeg().is_some() {
             // a joined stream: an ordinary MP4 plays everywhere and can be
             // wound forward; if that fails the .ts file stays as it is
             progress.assembling.store(true, Ordering::Relaxed);
             let (input, tmp) = (part.clone(), part.with_extension("mp4tmp"));
             let t2 = tmp.clone();
-            // ffmpeg missing: fetched again first
-            crate::tools::restore_ffmpeg(&self.client()).await;
             progress.set_step(Some(Step::ToMp4));
             let (p2, c2) = (progress.clone(), cancel.clone());
             let r = tokio::task::spawn_blocking(move || mux::ts_to_mp4(&input, &t2, &|f| p2.step_at(f), Some(&c2))).await;
@@ -2349,10 +2399,14 @@ impl Manager {
         let (Some(page), Some(key)) = (rec.source_page.clone(), rec.source_key.clone()) else {
             return Ok(());
         };
+        let force = self.relink.lock_ok().contains(&id);
         let started = !rec.segments.is_empty() || rec.downloaded > 0;
         let old = Utc::now().signed_duration_since(rec.added_at) > chrono::Duration::minutes(30);
-        if !started && !old {
+        if !force && !started && !old {
             return Ok(());
+        }
+        if force {
+            ytdlp::forget(&page);
         }
         let job = tokio::task::spawn_blocking(move || ytdlp::resolve_key(&page, &key));
         let fresh = tokio::select! {

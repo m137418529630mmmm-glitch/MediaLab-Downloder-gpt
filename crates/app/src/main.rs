@@ -1634,7 +1634,14 @@ fn relay_refused(ui: &Ui, id: u64) -> bool {
     let refused = err.contains("HTTP 403") || err.contains("HTTP 401");
     // a site's video (yt-dlp found its link): a fresh link is fetched by the
     // engine itself, the browser can't help with it
-    if v.kind != DownloadKind::Http || v.downloaded > 0 || !refused || !v.url.starts_with("http") || v.source_key.is_some() {
+    if v.kind != DownloadKind::Http
+        || v.downloaded > 0
+        || !refused
+        || !v.url.starts_with("http")
+        || v.source_key.is_some()
+        || v.source_page.is_some()
+        || v.url.contains("googlevideo.com")
+    {
         return false;
     }
     let times = RELAYED.with(|r| {

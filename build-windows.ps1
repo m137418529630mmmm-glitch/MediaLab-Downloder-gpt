@@ -139,6 +139,17 @@ if (-not (Test-Path "$cache\yt-dlp.exe")) {
         Write-Host "Could not download yt-dlp now. MediaLab Downloader gets it by itself later." -ForegroundColor Yellow
     }
 }
+if (-not (Test-Path "$cache\deno.exe")) {
+    Step "Downloading Deno (deno.exe - V8 JS runtime for yt-dlp)"
+    try {
+        $denoZip = "$cache\deno.zip"
+        Invoke-WebRequest "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip" -OutFile $denoZip
+        Expand-Archive -Path $denoZip -DestinationPath $cache -Force
+        Remove-Item -Force $denoZip -ErrorAction SilentlyContinue
+    } catch {
+        Write-Host "Could not download deno.exe now. MediaLab Downloader will fall back to QuickJS." -ForegroundColor Yellow
+    }
+}
 # Visual C++ runtime: the program already carries it (static CRT, see
 # .cargo\config.toml). Optional: put Microsoft's vc_redist.x64.exe into
 # build-cache yourself and the installer also installs it where it is missing.
@@ -182,7 +193,7 @@ if ((Test-Path $signedXpi) -and ((Get-XpiVersion $signedXpi) -eq $extVersion)) {
 if (-not (Test-Path $xpiOut)) {
     Write-Warning "No signed Firefox add-on $extVersion yet: this setup has none (the release signs it). Firefox users of this build add it from the folder."
 }
-foreach ($f in @("ffmpeg.exe", "yt-dlp.exe", "ffmpeg-version.txt", "ffmpeg-LICENSE.txt", "lame-COPYING.txt", "openh264-LICENSE.txt")) {
+foreach ($f in @("ffmpeg.exe", "yt-dlp.exe", "deno.exe", "qjs.exe", "ffmpeg-version.txt", "ffmpeg-LICENSE.txt", "lame-COPYING.txt", "openh264-LICENSE.txt")) {
     if (Test-Path "$cache\$f") { Copy-Item "$cache\$f" $tools -Force }
 }
 

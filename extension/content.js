@@ -473,6 +473,7 @@
   let cur = null; // the target the mouse chose
   let recentCard = null; // { a, t }: the card the mouse was on a moment ago
   let hiddenTarget = null; // closed with its X: comes back when the mouse comes to a target again
+  let pageHiddenUrl = ""; // closed with its X: stays hidden on this page until URL changes or reload
   let hiddenLeft = false;
   let mainAt = 0;
   let mainV = null;
@@ -863,7 +864,7 @@
     .part { display: inline-flex; align-items: center; gap: 5px; padding: 3px 7px; cursor: default; }
     .part:hover { background: rgba(255,255,255,.12); }
     .btn.drag .part { cursor: grabbing; }
-    .side { padding: 3px 6px; cursor: default; border-left: 1px solid rgba(255,255,255,.28); display: inline-flex; align-items: center; }
+    .side { padding: 3px 6px; cursor: pointer; border-left: 1px solid rgba(255,255,255,.28); display: inline-flex; align-items: center; }
     .side:hover { background: rgba(255,255,255,.18); }
     .ico { width: 13px; height: 13px; flex: none; }
     .caret { font-size: 9px; opacity: .9; }
@@ -1056,7 +1057,8 @@
             el("span", { id: "label", text: "Download this video" }),
             el("span", { class: "caret", text: "▼" })
           ),
-          el("span", { class: "side", id: "close", title: "Hide", text: "✕", tabindex: "0", role: "button", "aria-label": "Hide" })
+          el("span", { class: "side", id: "reload", title: T("Reload qualities", "إعادة البحث عن الجودات"), text: "↻", tabindex: "0", role: "button", "aria-label": T("Reload qualities", "إعادة البحث عن الجودات") }),
+          el("span", { class: "side", id: "close", title: T("Hide on this page", "إخفاء من هذه الصفحة"), text: "✕", tabindex: "0", role: "button", "aria-label": T("Hide on this page", "إخفاء من هذه الصفحة") })
         ),
         list
       )
@@ -1121,6 +1123,7 @@
         }
       });
     };
+    press("reload", () => reloadQualities(b));
     press("close", () => hideNow(b));
     // the keyboard: Enter / Space opens it like a click
     grab.addEventListener("keydown", (e) => {
@@ -1507,6 +1510,7 @@
     const t = b.video;
     clearTimeout(b.prefetch);
     const link = ownLink(t) || (TOP && isMain(t) && !isAudioTarget(t) ? cleanLink(location.href) : "");
+    pageHiddenUrl = location.href;
     hiddenTarget = t;
     hiddenLeft = false;
     cur = null;
@@ -1517,7 +1521,9 @@
     b.help = false;
     b.asked = "";
     b.lastOkAt = 0;
+    b.dismissed = true;
     b.host.style.display = "none";
+    removeAll();
     try {
       safeSend({ type: "swiftget-forget-video", link, page: TOP ? location.href : "" }, () => void chrome.runtime.lastError);
     } catch (_) {
@@ -1525,9 +1531,31 @@
     }
   }
 
+  function reloadQualities(b) {
+    const t = b.video;
+    clearTimeout(b.prefetch);
+    const link = ownLink(t) || (TOP && isMain(t) && !isAudioTarget(t) ? cleanLink(location.href) : "");
+    b.own = null;
+    b.ownFor = "";
+    b.loading = true;
+    b.open = true;
+    b.help = false;
+    b.asked = "";
+    renderOne(b, T("Looking for the video qualities…", "جاري البحث عن الجودات…"));
+    try {
+      safeSend({ type: "swiftget-forget-video", link, page: TOP ? location.href : "" }, () => {
+        void chrome.runtime.lastError;
+        lookUp(b, "", false);
+      });
+    } catch (_) {
+      lookUp(b, "", false);
+    }
+  }
+
   // everything starts again (the add-in was switched off and on): like a fresh page
   function resetAll() {
     removeAll();
+    pageHiddenUrl = "";
     hiddenTarget = null;
     hiddenLeft = false;
     cur = null;
@@ -2466,6 +2494,13 @@
     if (dead) return;
     lastPlaceAt = Date.now();
     if (!panelAllowed()) return;
+    if (pageHiddenUrl) {
+      if (pageHiddenUrl === location.href) {
+        if (theBubble) theBubble.host.style.display = "none";
+        return;
+      }
+      pageHiddenUrl = "";
+    }
     if (hiddenByOtherFrame()) {
       if (theBubble) theBubble.host.style.display = "none";
       return;
@@ -2735,6 +2770,7 @@
     if (msg.type === "swiftget-open-panel") {
       const v = biggestVideo();
       if (!v) return false;
+      pageHiddenUrl = "";
       hiddenTarget = null;
       cur = v;
       place();

@@ -205,7 +205,10 @@ Root: HKCU; Subkey: "Software\Google\Chrome\NativeMessagingHosts\com.medialab.do
 Root: HKCU; Subkey: "Software\Chromium\NativeMessagingHosts\com.medialab.downloader"; ValueType: none; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Microsoft\Edge\NativeMessagingHosts\com.medialab.downloader"; ValueType: none; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.medialab.downloader"; ValueType: none; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Opera Software\Opera Stable\NativeMessagingHosts\com.medialab.downloader"; ValueType: none; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Vivaldi\NativeMessagingHosts\com.medialab.downloader"; ValueType: none; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Mozilla\NativeMessagingHosts\com.medialab.downloader"; ValueType: none; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\MediaLab"; ValueType: none; Flags: uninsdeletekey
 ; "Open MediaLab Downloader" in the browser add-in (medialab-downloader://open). The
 ; address given by the browser is never passed to the program.
 Root: HKCU; Subkey: "Software\Classes\medialab-downloader"; ValueType: string; ValueName: ""; ValueData: "URL:MediaLab Downloader"; Flags: uninsdeletekey
@@ -232,14 +235,25 @@ Filename: "{app}\{#MyAppExe}"; Flags: nowait; Check: IsAutoUpdate
 
 
 [UninstallRun]
-Filename: "{cmd}"; Parameters: "/C taskkill /IM {#MyAppExe} /F"; Flags: runhidden; RunOnceId: "StopMediaLab"
-Filename: "{cmd}"; Parameters: "/C taskkill /IM medialab-host-* /F"; Flags: runhidden; RunOnceId: "StopMediaLabHost"
+Filename: "{cmd}"; Parameters: "/C taskkill /IM {#MyAppExe} /F >nul 2>&1"; Flags: runhidden; RunOnceId: "StopMediaLab"
+Filename: "{cmd}"; Parameters: "/C taskkill /IM medialab-host.exe /F >nul 2>&1"; Flags: runhidden; RunOnceId: "StopMediaLabHostExe"
+Filename: "{cmd}"; Parameters: "/C taskkill /IM medialab-host-* /F >nul 2>&1"; Flags: runhidden; RunOnceId: "StopMediaLabHost"
+Filename: "{cmd}"; Parameters: "/C taskkill /IM yt-dlp.exe /F >nul 2>&1"; Flags: runhidden; RunOnceId: "StopYtDlp"
+Filename: "{cmd}"; Parameters: "/C taskkill /IM ffmpeg.exe /F >nul 2>&1"; Flags: runhidden; RunOnceId: "StopFfmpeg"
+Filename: "{cmd}"; Parameters: "/C taskkill /IM deno.exe /F >nul 2>&1"; Flags: runhidden; RunOnceId: "StopDeno"
+Filename: "{cmd}"; Parameters: "/C taskkill /IM qjs.exe /F >nul 2>&1"; Flags: runhidden; RunOnceId: "StopQjs"
+Filename: "{cmd}"; Parameters: "/C netsh advfirewall firewall delete rule name=""MediaLab Downloader torrents"" >nul 2>&1"; Flags: runhidden; RunOnceId: "RemoveFirewallRule"
 
 [UninstallDelete]
+; Complete root uninstall: remove all program files, bundled tools, extension folders, and user data
 Type: filesandordirs; Name: "{app}\extension"
 Type: filesandordirs; Name: "{app}\extension-firefox"
 Type: filesandordirs; Name: "{app}\tools"
-Type: filesandordirs; Name: "{userappdata}\MediaLab\MediaLabDownloader\data\host"
+Type: filesandordirs; Name: "{app}"
+Type: filesandordirs; Name: "{userappdata}\MediaLab\MediaLabDownloader"
+Type: dirifempty; Name: "{userappdata}\MediaLab"
+Type: filesandordirs; Name: "{localappdata}\MediaLab\MediaLabDownloader"
+Type: dirifempty; Name: "{localappdata}\MediaLab"
 
 [Code]
 function IsAutoUpdate: Boolean;

@@ -166,6 +166,19 @@ jobs:
           Copy-Item 'target\x86_64-pc-windows-msvc\release\MediaLabDownloader.exe' $stage
           Copy-Item 'target\x86_64-pc-windows-msvc\release\medialab-host.exe' $stage
           Copy-Item ffmpeg-out/* $stage/tools/ -Force
+          # Bundle latest yt-dlp.exe (SHA-256 verified) + QuickJS-NG qjs.exe (JS runtime for YouTube)
+          $sums = (Invoke-WebRequest 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS' -UseBasicParsing).Content
+          if ($sums -is [byte[]]) { $sums = [Text.Encoding]::UTF8.GetString($sums) }
+          $ytWant = ($sums -split "`n" | Where-Object { $_ -match '^([0-9a-fA-F]{64})\s+\*?yt-dlp\.exe\s*$' } | ForEach-Object { ($_ -split '\s+')[0] } | Select-Object -First 1)
+          Invoke-WebRequest 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe' -OutFile "$stage\tools\yt-dlp.exe" -UseBasicParsing
+          if (-not $ytWant -or (Get-FileHash "$stage\tools\yt-dlp.exe" -Algorithm SHA256).Hash -ne $ytWant.ToUpper()) { throw 'yt-dlp.exe SHA-256 mismatch' }
+          # Bundle Deno (V8 JS runtime, yt-dlp's primary recommended engine) for fast, rock-solid YouTube challenge solving
+          $denoZip = Join-Path $env:RUNNER_TEMP 'deno-x86_64-pc-windows-msvc.zip'
+          Invoke-WebRequest 'https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip' -OutFile $denoZip -UseBasicParsing
+          Expand-Archive -Path $denoZip -DestinationPath "$stage\tools" -Force
+          if (-not (Test-Path "$stage\tools\deno.exe")) { throw 'deno.exe missing after extract' }
+          & "$stage\tools\deno.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw 'deno.exe smoke test failed' }
           Copy-Item 'THIRD-PARTY-NOTICES.txt' $stage
           Set-Content -Path "$stage\LICENSE.txt" -Value 'See THIRD-PARTY-NOTICES.txt and the source repository for license information.' -Encoding UTF8
           Copy-Item 'extension\*' "$stage\extension" -Recurse -Force

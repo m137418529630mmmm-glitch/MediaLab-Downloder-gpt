@@ -105,7 +105,21 @@ fn detect() -> Vec<Browser> {
 /// missing or was changed (an antivirus, a half-finished copy...), the
 /// browser says "files missing or unreadable" and won't load it, so the
 /// folder is put back in order from this copy first.
-include!(concat!(env!("OUT_DIR"), "/extension_files.rs"));
+const EXTENSION_FILES: &[(&str, &[u8])] = &[
+    ("background.js", include_bytes!("../../../extension/background.js")),
+    ("early.js", include_bytes!("../../../extension/early.js")),
+    ("hook.js", include_bytes!("../../../extension/hook.js")),
+    ("content.js", include_bytes!("../../../extension/content.js")),
+    ("yt-core.js", include_bytes!("../../../extension/yt-core.js")),
+    ("popup.html", include_bytes!("../../../extension/popup.html")),
+    ("popup.js", include_bytes!("../../../extension/popup.js")),
+    ("options.html", include_bytes!("../../../extension/options.html")),
+    ("options.js", include_bytes!("../../../extension/options.js")),
+    ("icons/icon16.png", include_bytes!("../../../extension/icons/icon16.png")),
+    ("icons/icon32.png", include_bytes!("../../../extension/icons/icon32.png")),
+    ("icons/icon48.png", include_bytes!("../../../extension/icons/icon48.png")),
+    ("icons/icon128.png", include_bytes!("../../../extension/icons/icon128.png")),
+];
 const MANIFEST: &[u8] = include_bytes!("../../../extension/manifest.json");
 const MANIFEST_FIREFOX: &[u8] = include_bytes!("../../../extension/manifest.firefox.json");
 
@@ -146,11 +160,39 @@ pub(crate) fn put_extension(dir: &Path, firefox: bool) -> bool {
 
 /// At start: the add-in folders next to the program are complete and carry
 /// the key (an add-in loaded from them before gets the key at once).
+fn clean_stale_extension_files(dir: &Path) {
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            let known = n == "icons"
+                || n == "manifest.json"
+                || n == "token.json"
+                || EXTENSION_FILES.iter().any(|(f, _)| *f == n);
+            if !known {
+                let p = e.path();
+                let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+            }
+        }
+    }
+}
+
 pub(crate) fn prepare_extension_folders() {
-    // right now (not later): an add-in that reloads after an update reads
-    // the key at once
+    // Update BOTH the install folder and any existing data-folder copy (and remove stale files
+    // from older versions) so whichever folder the browser loaded from auto-reloads cleanly.
     for firefox in [false, true] {
-        let _ = extension_dir(firefox);
+        let name = if firefox { "extension-firefox" } else { "extension" };
+        if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+            let d = dir.join(name);
+            if d.is_dir() {
+                clean_stale_extension_files(&d);
+            }
+            let _ = put_extension(&d, firefox);
+        }
+        let own = swiftget_engine::default_data_dir().join(name);
+        if own.is_dir() {
+            clean_stale_extension_files(&own);
+            let _ = put_extension(&own, firefox);
+        }
     }
 }
 
@@ -167,7 +209,7 @@ pub(crate) fn repair_extension() -> bool {
                 if let Ok(rd) = std::fs::read_dir(&d) {
                     for e in rd.flatten() {
                         let n = e.file_name().to_string_lossy().to_string();
-                        let known = n == "icons" || n == "manifest.json" || n == "token.json" || EXTENSION_FILES.iter().any(|(f, _)| *f == n || f.split('/').next() == Some(n.as_str()));
+                        let known = n == "icons" || n == "manifest.json" || n == "token.json" || EXTENSION_FILES.iter().any(|(f, _)| *f == n);
                         if !known {
                             let p = e.path();
                             let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
@@ -283,22 +325,35 @@ pub(crate) fn update_firefox_addon(ui: &Ui) {
 
 pub(crate) fn open(ui: &Ui) {
     let Some(d) = ui.browsers.upgrade() else { return };
-    let list = detect();
-    let rows: Vec<BrowserRow> = list
-        .iter()
-        .map(|b| BrowserRow {
-            name: b.name.into(),
-            tint: b.tint,
-            installed: b.exe.is_some(),
-            action: t(if b.store.is_empty() { "Click to add" } else { "Click to add from the store" }).into(),
-        })
-        .collect();
-    *ui.browser_list.borrow_mut() = list;
-    d.set_browsers(ModelRc::new(VecModel::from(rows)));
     d.set_steps(SharedString::new());
-    d.set_folder(extension_dir(false).map(|p| p.display().to_string()).unwrap_or_default().into());
     open_window!(d);
     d.window().set_minimized(false);
+    // Run browser detection & extension folder verification on a background thread
+    // so the dialog opens instantaneously and never freezes the UI thread.
+    let w = d.as_weak();
+    std::thread::spawn(move || {
+        let list = detect();
+        let folder = extension_dir(false).map(|p| p.display().to_string()).unwrap_or_default();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(d) = w.upgrade() else { return };
+            let rows: Vec<BrowserRow> = list
+                .iter()
+                .map(|b| BrowserRow {
+                    name: b.name.into(),
+                    tint: b.tint,
+                    installed: b.exe.is_some(),
+                    action: t(if b.store.is_empty() { "Click to add" } else { "Click to add from the store" }).into(),
+                })
+                .collect();
+            HOME.with(|h| {
+                if let Some(ui) = h.borrow().as_ref() {
+                    *ui.browser_list.borrow_mut() = list;
+                }
+            });
+            d.set_browsers(ModelRc::new(VecModel::from(rows)));
+            d.set_folder(folder.into());
+        });
+    });
 }
 
 fn launch(exe: &Path, url: &str) {
@@ -341,27 +396,35 @@ fn add(ui: &Ui, i: usize) {
         });
         return;
     }
-    let Some(dir) = extension_dir(b.firefox) else {
-        d.set_steps(t("The extension folder was not found next to MediaLabDownloader.exe. Install MediaLab Downloader again.").into());
-        return;
-    };
-    let path = dir.display().to_string();
-    let path_bg = path.clone();
+    let w = d.as_weak();
+    let is_ff = b.firefox;
+    let b_name = b.name;
     let exe_bg = exe.clone();
     let page_bg = b.extensions_page;
     std::thread::spawn(move || {
-        if let Ok(mut c) = arboard::Clipboard::new() {
-            let _ = c.set_text(path_bg);
+        let dir = extension_dir(is_ff);
+        if let Some(ref d_path) = dir {
+            let p_str = d_path.display().to_string();
+            if let Ok(mut c) = arboard::Clipboard::new() {
+                let _ = c.set_text(p_str);
+            }
+            launch(&exe_bg, page_bg);
         }
-        launch(&exe_bg, page_bg);
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(d) = w.upgrade() else { return };
+            let Some(dir) = dir else {
+                d.set_steps(t("The extension folder was not found next to MediaLabDownloader.exe. Install MediaLab Downloader again.").into());
+                return;
+            };
+            d.set_folder(dir.display().to_string().into());
+            let steps = if is_ff {
+                t("Firefox opened its add-ons debugging page.\n1. Click \"Load Temporary Add-on…\".\n2. Paste the folder path (Ctrl+V, it is already copied) and open the file \"manifest.json\" in it.\n\nFirefox removes add-ons loaded this way when it closes. To keep it for good the extension must be signed by Mozilla (free) – ask for the signed version.")
+            } else {
+                tf("{} opened its extensions page.\n1. Turn on \"Developer mode\" (a switch on that page).\n2. Click \"Load unpacked\".\n3. Paste the folder path (Ctrl+V – it is already copied) and click \"Select folder\".\n\nThat's all: the MediaLab Downloader icon appears next to the address bar. You do this only once.", &[&b_name])
+            };
+            d.set_steps(steps.into());
+        });
     });
-    d.set_folder(path.clone().into());
-    let steps = if b.firefox {
-        t("Firefox opened its add-ons debugging page.\n1. Click \"Load Temporary Add-on…\".\n2. Paste the folder path (Ctrl+V, it is already copied) and open the file \"manifest.json\" in it.\n\nFirefox removes add-ons loaded this way when it closes. To keep it for good the extension must be signed by Mozilla (free) – ask for the signed version.")
-    } else {
-        tf("{} opened its extensions page.\n1. Turn on \"Developer mode\" (a switch on that page).\n2. Click \"Load unpacked\".\n3. Paste the folder path (Ctrl+V – it is already copied) and click \"Select folder\".\n\nThat's all: the MediaLab Downloader icon appears next to the address bar. You do this only once.", &[&b.name])
-    };
-    d.set_steps(steps.into());
 }
 
 thread_local! {
@@ -380,8 +443,13 @@ pub(crate) fn wire(ui: &Ui) {
         let w = d.as_weak();
         d.on_copy_folder(move || {
             if let Some(d) = w.upgrade() {
-                if let Ok(mut c) = arboard::Clipboard::new() {
-                    let _ = c.set_text(d.get_folder().to_string());
+                let f = d.get_folder().to_string();
+                if !f.is_empty() {
+                    std::thread::spawn(move || {
+                        if let Ok(mut c) = arboard::Clipboard::new() {
+                            let _ = c.set_text(f);
+                        }
+                    });
                 }
             }
         });
@@ -392,7 +460,9 @@ pub(crate) fn wire(ui: &Ui) {
             if let Some(d) = w.upgrade() {
                 let f = d.get_folder().to_string();
                 if !f.is_empty() {
-                    let _ = open::that_detached(f);
+                    std::thread::spawn(move || {
+                        let _ = open::that_detached(f);
+                    });
                 }
             }
         });

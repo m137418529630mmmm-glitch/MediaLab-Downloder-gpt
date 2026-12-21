@@ -1006,16 +1006,17 @@ function groupMedia(real, tab, pageName, pics = new Map()) {
       .trim();
   videoList.forEach((g, i) => {
     g.opts = g.opts.filter((o) => !(hasReal && o.resolve));
-    // the same quality twice: once
+    // qualities with a size first (best on top), direct MP4 before HLS stream
+    g.opts.sort((a, b) => heightOfItem(b) - heightOfItem(a) || (a.hls ? 1 : 0) - (b.hls ? 1 : 0));
+    // the same resolution twice (e.g. HLS + direct MP4): keep only the single best one
     const seen = new Set();
     g.opts = g.opts.filter((o) => {
-      const k = o.yt ? o.yt.key || o.label : o.label;
+      const h = heightOfItem(o);
+      const k = h > 0 ? `h:${h}` : (o.yt ? o.yt.key || o.label : o.label);
       if (seen.has(k)) return false;
       seen.add(k);
       return true;
     });
-    // qualities with a size first (best on top); "Video" (no size known) after them
-    g.opts.sort((a, b) => heightOfItem(b) - heightOfItem(a));
     if (g.opts.some((o) => heightOfItem(o)) && g.opts.length > 1) g.opts = g.opts.filter((o) => heightOfItem(o) || !/^video\b/i.test(o.label));
     if (!g.name) {
       const metaName = (g.opts.find((o) => o.name && !isCodeName(o.name)) || {}).name || "";

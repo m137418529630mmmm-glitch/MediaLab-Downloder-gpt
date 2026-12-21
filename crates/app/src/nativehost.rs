@@ -73,7 +73,6 @@ pub(crate) fn install(data_dir: &Path) {
     for folder in crate::browser::extension_folders() {
         ids.insert(chrome_id_for_path(&folder));
     }
-    ids.insert("lmjnegcaeklhafolokijcfjliaokphfk".to_string());
     let _ = write_if_changed(&dir.join("chromium.json"), chromium_manifest(&host, &ids).as_bytes());
     let _ = write_if_changed(&dir.join("firefox.json"), firefox_manifest(&host).as_bytes());
     *STATE.lock_ok() = Some(State { dir: dir.clone(), ids });

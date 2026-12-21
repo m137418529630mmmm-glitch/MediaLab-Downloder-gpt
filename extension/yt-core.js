@@ -163,10 +163,13 @@ function buildOptions(streams, mp3Kbps) {
 
   const options = [];
   const seen = new Set();
-  // MediaLab filter: max 1080p, MP4 (H.264) only — no 2K/4K/8K, WEBM, AV1, or MKV.
-  const videos = main
-    .filter((s) => (s.kind === "v" || s.kind === "av") && (s.h || 0) <= 1080 && s.ext === "mp4" && s.codec !== "AV1")
-    .sort((a, b) => (b.h || 0) - (a.h || 0) || (b.fps || 30) - (a.fps || 30) || b.size - a.size);
+  // Prefer <= 1080p MP4 (H.264) for clean single-format downloads; automatically fall back
+  // to all available formats if a video only offers WebM/AV1/>1080p.
+  let videos = main.filter((s) => (s.kind === "v" || s.kind === "av") && (s.h || 0) <= 1080 && s.ext === "mp4" && s.codec !== "AV1");
+  if (!videos.length) {
+    videos = main.filter((s) => s.kind === "v" || s.kind === "av");
+  }
+  videos.sort((a, b) => (b.h || 0) - (a.h || 0) || (b.fps || 30) - (a.fps || 30) || b.size - a.size);
 
   for (const v of videos) {
     const q = `${v.h ? v.h + "p" : "video"}${v.fps && v.fps > 30 ? v.fps : ""}`;
@@ -174,10 +177,10 @@ function buildOptions(streams, mp3Kbps) {
     const tag = qualityTag(v.h);
     const named = tag ? `${q} ${tag}` : q;
     const kbpsOf = (size) => (size && v.dur ? Math.round((size * 8) / v.dur / 1000) : 0);
-    const key = `${q}|${fmt}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
+    // Deduplicate by resolution so each quality appears once.
+    if (seen.has(q)) continue;
     if (v.kind === "av") {
+      seen.add(q);
       options.push({
         label: `${named} · ${fmt}`,
         sub: `${fmtSize(v.size)} · video with sound`,
@@ -193,12 +196,17 @@ function buildOptions(streams, mp3Kbps) {
       });
       continue;
     }
-    // MP4 only: require matching m4a/mp4 audio (never fall back to MKV/WEBM).
-    const audio = bestAudio("m4a");
-    const ext = "mp4";
-    if (!audio) continue; // the player has not loaded matching audio yet
+    // Prefer matching m4a/mp4 audio; fall back to any available audio stream so no video is lost.
+    let audio = bestAudio("m4a") || bestAudio(v.ext);
+    let ext = v.ext === "webm" ? "webm" : "mp4";
+    if (!audio && audios.length) {
+      audio = audios[0];
+      ext = "mp4";
+    }
+    if (!audio) continue; // the player has not loaded any sound yet
+    seen.add(q);
     options.push({
-      label: `${named} · ${ext === "mkv" ? "MKV" : fmt}`,
+      label: `${named} · ${ext.toUpperCase()}`,
       sub: fmtSize(v.size + audio.size),
       quality: q,
       tag,
@@ -211,7 +219,7 @@ function buildOptions(streams, mp3Kbps) {
       size: v.size + audio.size,
     });
   }
-  const audioOnly = bestAudio("m4a");
+  const audioOnly = bestAudio("m4a") || audios[0];
   if (audioOnly) {
     options.push({
       label: `Audio only · ${audioOnly.ext.toUpperCase()}${audioOnly.abr ? " " + audioOnly.abr + "k" : ""}`,

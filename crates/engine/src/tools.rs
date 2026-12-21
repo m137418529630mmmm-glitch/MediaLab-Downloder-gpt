@@ -354,6 +354,9 @@ const QJS_SHA256: &str = "ff03398d74ea6e6bd3a8e58058f7003225abcac229d7d57775b7aa
 /// it with its place: Deno or Node.js the user has, else our QuickJS
 /// (fetched now when it isn't there yet; blocking, a few seconds).
 pub fn js_runtime() -> Option<(&'static str, PathBuf)> {
+    if let Some(d) = bundled("deno") {
+        return Some(("deno", d));
+    }
     if let Some(found) = installed_js_runtime() {
         return Some(found);
     }
@@ -433,9 +436,19 @@ pub async fn restore_ffmpeg(client: &reqwest::Client) -> bool {
 
 /// Check both tools now (only does work when a day has passed or one is
 /// missing). Never shows anything; errors just mean "try again later".
+async fn ensure_qjs(client: &reqwest::Client) {
+    if !cfg!(windows) || bundled("deno").is_some() || installed_js_runtime().is_some() || bundled("qjs").is_some() {
+        return;
+    }
+    let Some(dir) = writable_dir("qjs") else { return };
+    let url = format!("https://github.com/quickjs-ng/quickjs/releases/download/{QJS_VERSION}/qjs-windows-x86_64.exe");
+    let _ = download(client, &url, &dir.join(exe("qjs")), QJS_SHA256).await;
+}
+
 pub async fn update_all(client: reqwest::Client, data_dir: PathBuf) {
     yt_dlp(&client, &data_dir).await;
     restore_ffmpeg(&client).await;
+    ensure_qjs(&client).await;
     ffmpeg_cleanup();
     aria2_cleanup();
     // leftovers of earlier updates
@@ -451,7 +464,10 @@ pub fn spawn_updater(rt: &tokio::runtime::Handle, client: reqwest::Client, data_
     rt.spawn(async move {
         // let the app start first (a few seconds only when a tool went
         // missing: it is fetched again at once)
-        let missing = bundled("yt-dlp").is_none() || bundled("ffmpeg").is_none() || (cfg!(windows) && ytdlp_folder_build().is_none());
+        let missing = bundled("yt-dlp").is_none()
+            || bundled("ffmpeg").is_none()
+            || (cfg!(windows) && ytdlp_folder_build().is_none())
+            || (cfg!(windows) && bundled("deno").is_none() && installed_js_runtime().is_none() && bundled("qjs").is_none());
         tokio::time::sleep(Duration::from_secs(if missing { 3 } else { 20 })).await;
         loop {
             update_all(client.clone(), data_dir.clone()).await;
